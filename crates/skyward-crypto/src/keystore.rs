@@ -154,6 +154,35 @@ impl StoredKey {
         self.stretching.as_deref()
     }
 
+    /// Shape of the stored key for the log: lengths and presence only,
+    /// never key material. Whether a keymaster blob is there is what
+    /// tells a hardware-wrapped key (empty authentication) from a
+    /// software-wrapped one.
+    pub fn shape(&self) -> String {
+        format!(
+            "encrypted {}B keymaster_blob {} secdiscardable {} stretching {}",
+            self.encrypted.len(),
+            match &self.key_blob {
+                Some(blob) => format!("{}B", blob.len()),
+                None => "none".to_string(),
+            },
+            match self.secdiscardable_hash.is_empty() {
+                true => "none",
+                false => "present",
+            },
+            match &self.stretching {
+                // The stretching file holds a method name ("nopassword"
+                // or a scrypt line), not a secret.
+                Some(s) => String::from_utf8_lossy(s).trim().to_string(),
+                None => "none".to_string(),
+            },
+        )
+    }
+
+    pub fn has_key_blob(&self) -> bool {
+        self.key_blob.is_some()
+    }
+
     /// What the wrapping is bound to: the directory's own hash and whatever
     /// secret guards it. A wrong secret gives a wrong binding, and the
     /// unwrapping fails rather than producing a key that looks usable.
@@ -313,6 +342,65 @@ mod tests {
             key.to_vec(),
             "the empty secret does"
         );
+    }
+
+    /// A key service that opens only what was bound to the directory
+    /// alone (empty authentication), as keymaster does for a key whose
+    /// authentication was cleared.
+    struct EmptyAuthService {
+        app_id: Vec<u8>,
+        key: Vec<u8>,
+    }
+
+    impl Decryptor for EmptyAuthService {
+        fn hardware(&self) -> Result<Hardware> {
+            bail!("not asked")
+        }
+        fn usable(&self, _: &[u8], _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn gcm_decrypt_with_note(
+            &self,
+            blob: &[u8],
+            app_id: &[u8],
+            _: &[u8],
+            _: &[u8],
+            note: Option<&crate::token::Token>,
+        ) -> Result<Vec<u8>> {
+            if blob.is_empty() || app_id != self.app_id || note.is_some() {
+                bail!("the key service refuses this binding");
+            }
+            Ok(self.key.clone())
+        }
+        fn authorizations(&self, _: &[u8], _: &[u8]) -> Result<Vec<(i32, i64)>> {
+            bail!("not asked")
+        }
+    }
+
+    /// Clearing authentication rewraps the CE key under keymaster with
+    /// empty authentication (AOSP KeyAuthentication::usesKeymaster is
+    /// true when the secret is empty): the directory gains a keymaster
+    /// blob and the software empty secret does NOT open it — the
+    /// hardware path with app_id = secdiscardable hash alone does.
+    /// This is the media17 miss: it tried only the software empty
+    /// secret.
+    #[test]
+    fn a_key_with_cleared_authentication_opens_through_the_key_service() {
+        let key = [0xA5u8; 64];
+        let blob = [9u8; 256];
+        let hash = hash_with_prefix(SECDISCARDABLE_PREFIX, &blob);
+        let mut s = stored(&blob, vec![7u8; NONCE_BYTES + TAG_BYTES + 64]);
+        s.key_blob = Some(vec![1u8; 512]);
+        assert!(s.has_key_blob());
+        assert!(
+            s.unwrap(Unwrap::<NoService>::Secret(&[])).is_err(),
+            "software empty secret must not open a hardware-wrapped key"
+        );
+        let service = EmptyAuthService {
+            app_id: hash,
+            key: key.to_vec(),
+        };
+        assert_eq!(s.unwrap(Unwrap::Hardware(&service)).unwrap(), key.to_vec());
     }
 
     #[test]

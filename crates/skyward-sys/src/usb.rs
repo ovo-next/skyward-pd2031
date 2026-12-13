@@ -101,6 +101,81 @@ pub fn switch(config: &str, timeout: Duration) -> Result<()> {
     }
 }
 
+/// Hand the port to fastbootd, with a second chance for a daemon that
+/// does not come up first time. The transplanted OrangeFox fastbootd
+/// on PD2031 left sys.usb.state at "none" (2026-12-13): binding waits
+/// on sys.usb.ffs.ready, which only fastbootd sets after writing its
+/// functionfs descriptors, so a daemon that dies or stalls before
+/// that (HAL lookup, library load) leaves the gadget unbound with
+/// nothing in the log. On failure: snapshot, restart the daemon once,
+/// wait for ffs.ready, and if the descriptors are ready but init has
+/// not bound the gadget, bind it directly the way init's rule would.
+pub fn switch_fastboot(timeout: Duration) -> Result<()> {
+    match switch("fastboot", timeout) {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            let _ = kmsg(&format!(
+                "usb: fastboot first attempt failed: {first:#}: {}",
+                snapshot()
+            ));
+            let _ = set_prop("ctl.restart", "fastbootd");
+            let start = Instant::now();
+            while start.elapsed() < timeout {
+                if prop("sys.usb.state").as_deref() == Some("fastboot") {
+                    keep_controller_awake();
+                    let _ = kmsg(&format!(
+                        "usb: fastboot up after daemon restart: {}",
+                        snapshot()
+                    ));
+                    return Ok(());
+                }
+                if prop("sys.usb.ffs.ready").as_deref() == Some("1") {
+                    match bind_fastboot_gadget() {
+                        Ok(()) => {
+                            keep_controller_awake();
+                            let _ = kmsg(&format!(
+                                "usb: fastboot gadget bound directly: {}",
+                                snapshot()
+                            ));
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            let _ = kmsg(&format!("usb: direct fastboot bind failed: {e:#}"));
+                            break;
+                        }
+                    }
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            let _ = kmsg(&format!(
+                "usb: fastboot still not up after restart: {}",
+                snapshot()
+            ));
+            Err(first)
+        }
+    }
+}
+
+/// Bind the fastboot function to the gadget and the controller, as
+/// init's `sys.usb.config=fastboot && ffs.ready=1` rule does. Only
+/// called once ffs.ready says the descriptors are written.
+fn bind_fastboot_gadget() -> Result<()> {
+    let gadget = "/config/usb_gadget/g1";
+    let _ = std::fs::write(format!("{gadget}/idProduct"), "0x4EE0");
+    let _ = std::fs::write(
+        format!("{gadget}/configs/b.1/strings/0x409/configuration"),
+        "fastboot",
+    );
+    let link = format!("{gadget}/configs/b.1/f1");
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(format!("{gadget}/functions/ffs.fastboot"), &link)?;
+    let controller = prop("sys.usb.controller")
+        .ok_or_else(|| anyhow::anyhow!("no sys.usb.controller"))?;
+    std::fs::write(format!("{gadget}/UDC"), &controller)?;
+    set_prop("sys.usb.state", "fastboot")?;
+    Ok(())
+}
+
 /// One line naming every layer between the computer and what the port
 /// offers, as init, the gadget and the controller each tell it: which
 /// function sits in each place of the configuration, whether adbd and

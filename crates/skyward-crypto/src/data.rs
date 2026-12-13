@@ -482,10 +482,17 @@ fn protector(user: u32) -> Result<crate::user::Protector> {
             ids.push(id.to_string());
         }
     }
-    let id = match crate::locksettings::current_protector(
+    let recorded_id = crate::locksettings::current_protector(
         Path::new(crate::locksettings::DATABASE),
         user,
-    )? {
+    )?;
+    // Which blobs exist and which the phone records as current, for
+    // the log: ids only. This tells a stale protector selection from
+    // a CE-wrap mismatch when decryption fails after a lock change.
+    let _ = skyward_sys::kmsg(&format!(
+        "decrypt: user {user} protector blobs {ids:?} recorded {recorded_id:?}"
+    ));
+    let id = match recorded_id {
         Some(recorded) => {
             anyhow::ensure!(
                 ids.contains(&recorded),
@@ -728,30 +735,79 @@ fn open_user_files<K: Decryptor + ?Sized>(
         .join("current");
     let stored =
         StoredKey::load(&dir).with_context(|| format!("read the key in {}", dir.display()))?;
-    // Removing the screen lock does not leave the CE key wrapped with
-    // the synthetic password's secret: vold clears the key's
-    // authentication, rewrapping it under an empty secret, while the
-    // protector that remains is enrolled against the default
-    // credential and still opens to a synthetic password. Unwrapping
-    // with that password's secret then fails on a phone with no lock,
-    // even though every step before it succeeded. The wrapping is
-    // authenticated, so trying the empty secret after the derived one
-    // can only open a key that was truly rewrapped that way; a phone
-    // with a lock keeps the derived secret and never reaches it.
-    let raw = match stored.unwrap(Unwrap::<K>::Secret(&file_secret)) {
-        Ok(raw) => raw,
-        Err(derived) => match stored.unwrap(Unwrap::<K>::Secret(&[])) {
+    // Removing the screen lock clears the CE key's authentication.
+    // In AOSP vold that does NOT mean a software wrap under an empty
+    // secret: KeyAuthentication::usesKeymaster() is true when the
+    // secret is empty, so the key is rewrapped by keymaster with
+    // empty authentication (app_id = secdiscardable hash alone) and
+    // the directory carries a keymaster_key_blob. Media17 tried only
+    // the software empty secret and still failed on-device. So try,
+    // in order, each candidate and log which opened it (names only,
+    // never secret bytes); every wrap is authenticated, so a wrong
+    // candidate cannot produce a usable-looking key:
+    //   1. derived file secret (lock set — the media14 path)
+    //   2. keymaster hardware, empty authentication (lock removed)
+    //   3. software empty secret
+    //   4. default-password variants (raw, padded stretched, and
+    //      file-secret derivations of both)
+    //   5. synthetic password raw / its gatekeeper derivation
+    let _ = skyward_sys::kmsg(&format!(
+        "decrypt: user {user} CE stored key {}",
+        stored.shape()
+    ));
+    let stretched_default = crate::user::stretched_without_credential();
+    let candidates: Vec<(&str, Option<Vec<u8>>)> = vec![
+        ("derived-file-secret", Some(file_secret.clone())),
+        ("hardware-empty-auth", None),
+        ("software-empty-secret", Some(Vec::new())),
+        (
+            "default-password-raw",
+            Some(crate::user::NO_CREDENTIAL.to_vec()),
+        ),
+        ("default-password-stretched", Some(stretched_default.clone())),
+        (
+            "file-secret-of-default-password",
+            Some(crate::user::file_secret(crate::user::NO_CREDENTIAL)),
+        ),
+        (
+            "file-secret-of-stretched-default",
+            Some(crate::user::file_secret(&stretched_default)),
+        ),
+        ("synthetic-password-raw", Some(synthetic_password.clone())),
+        (
+            "secret-gatekeeper-derivation",
+            Some(crate::user::secret_gatekeeper_password(&synthetic_password)),
+        ),
+    ];
+    let mut opened: Option<Vec<u8>> = None;
+    let mut last_err: Option<anyhow::Error> = None;
+    for (name, secret) in &candidates {
+        let attempt = match secret {
+            Some(secret) => stored.unwrap(Unwrap::<K>::Secret(secret)),
+            None => stored.unwrap(Unwrap::Hardware(service)),
+        };
+        match attempt {
             Ok(raw) => {
                 let _ = skyward_sys::kmsg(&format!(
-                    "decrypt: user {user} CE key was wrapped with no credential secret (lock removed)"
+                    "decrypt: user {user} CE key opened by candidate {name}"
                 ));
-                raw
+                opened = Some(raw);
+                break;
             }
-            Err(_) => {
-                return Err(derived)
-                    .with_context(|| format!("unwrap the key in {}", dir.display()));
+            Err(e) => {
+                let _ = skyward_sys::kmsg(&format!(
+                    "decrypt: user {user} CE candidate {name} refused: {e:#}"
+                ));
+                last_err = Some(e);
             }
-        },
+        }
+    }
+    let raw = match opened {
+        Some(raw) => raw,
+        None => {
+            return Err(last_err.expect("at least one candidate"))
+                .with_context(|| format!("unwrap the key in {}", dir.display()));
+        }
     };
     let raw = match wrapped {
         true => service

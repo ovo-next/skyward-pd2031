@@ -2313,7 +2313,7 @@ impl<'a> Pages<'a> {
                     ));
                 }
             }
-            if let Err(e) = skyward_sys::usb::switch("fastboot", USB_TIMEOUT) {
+            if let Err(e) = skyward_sys::usb::switch_fastboot(USB_TIMEOUT) {
                 skyward_sys::kmsg(&format!("fastbootd has not taken the port: {e:#}"))?;
                 app.report(&format!("{e:#}"), monotonic_ms());
             }
