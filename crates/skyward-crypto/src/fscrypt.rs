@@ -326,7 +326,7 @@ pub fn add_key_v1(raw: &[u8], wrapped: bool) -> Result<[u8; DESCRIPTOR_BYTES]> {
     for prefix in ["ext4", "f2fs", "fscrypt"] {
         let description =
             std::ffi::CString::new(format!("{prefix}:{}", hex::encode(descriptor)))
-                .with_context(|| format!("name the key for a policy of the first kind"))?;
+                .with_context(|| "name the key for a policy of the first kind".to_string())?;
         let made = keyutils::add_key(
             kind.as_ptr(),
             description.as_ptr(),
