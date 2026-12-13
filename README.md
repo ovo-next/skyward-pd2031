@@ -15,6 +15,47 @@ It includes all of Skyward's features, plus some additional extensions.
   <img src="assets/about-en.png" width="19%" alt="About">
 </p>
 
+## vivo Y73s（PD2031）中文说明
+
+本仓库是 Skyward 在 **vivo Y73s（PD2031 / V2031A，天玑 720 / MT6853，Android 10，内核 4.14.141，非 A/B 独立 recovery 分区）** 上的移植分支 `extra-web-061`，基于 [kirklin/skyward](https://github.com/kirklin/skyward) 0.6.1 与 skyward-extra 合并适配。关于本机署名：**By ovo落@coolapk**。
+
+> 状态说明：下文标注「已实测」的均在 PD2031 真机上验证过；标注「未验证 / 实验」的只是已实现或已打包，**不要当作已可用**。本移植只针对上述机型与 Android 10 原厂系统，其他机型、其他 Android 版本不能直接使用（Android 11/12 的 keystore、gatekeeper 接口与 fscrypt 版本都不同，需要重新适配）。
+
+### 与原版 Skyward / skyward-extra 的区别
+
+原版 Skyward 面向小米等较新机型（Android 16/17、A/B 分区）；本分支为 PD2031 做了整套降级与适配，主要改动如下：
+
+| 方面 | 本分支的改动 |
+| --- | --- |
+| 机型适配 | 新增 `devices/pd2031.toml`：1080×2400、density 480、Goodix 触摸（内核内置）、MTK DRM 显示、非 A/B 分区布局；原厂 recovery 为本地 dump（无 vivo OTA 包，配置里没有 `[stock]`，CI 打包矩阵跳过本机型，本地打包不受影响）；镜像保留原厂 vivo AVB footer，TEE 才能正确识别补丁级别 |
+| 数据解密 | 按 Android 10 FBE 流程复刻：读锁屏数据库判断锁类型 → scrypt 派生 → gatekeeper 1.0（HIDL，Trustonic TEE）验证并签发 HAT → keymaster 4.0 解合成密码与 CE 密钥 → 内核 fscrypt v1。**无锁时自动用默认凭据解密、不弹密码框；有锁屏密码时输入密码解密**，两者均已实测通过。图案锁、HMAC 协商、合成密码 keystore 文件格式等细节均已处理 |
+| Wi-Fi | MTK CONSYS 方案：`wmt_loader` / `wmt_launcher` 以 root 运行、写 `/dev/wmtWifi` 拉起 WLAN，固件预置到 `/etc/firmware`；支持保存网络与隐藏网络（0.6.1 上游功能）。已实测联网 |
+| 浏览器 | 新增 WPE WebKit 图形浏览器（非文字浏览器）：真实合成帧呈现（gralloc / AHardwareBuffer + EGL）、视频播放、双指捏合缩放、浏览器设置（默认缩放比例、捏合开关、桌面版开关，默认手机版 UA；B 站移动版改写）、状态栏不与页面重叠。浏览器资源包约 51 MB，装不进 recovery 镜像，首次打开时经 Wi-Fi 下载到 `/data/wpe`：分片托管在 Gitee（`ovo-1145/wpe-pd2031-bundle-media11`，25 × 2 MiB），逐片与整包 SHA-256 校验、断点续传、国内镜像竞速。帧率与流畅度仍在优化中，不承诺所有网页 60 fps |
+| 拼音输入法 | 新增中文拼音键盘：单行候选横滑显示 20 个、多字词优先、常用字/词频排序、隐藏键盘按钮与召回。排序仍在持续调优 |
+| vivo 反 su 补丁（autopatch） | 内置菜单「vivo反su补丁(ovo移植)」：可勾选 su 限制 / mount fix / do_mount_check 三项（默认全选），刷前自动备份 boot 并校验 SHA-256，已打过补丁会提示无需备份。注意 mount fix 在部分内核上已知会 bootloop，刷前请确认 |
+| Magisk | Magisk 模块管理、从 zip 安装等入口保留并适配本机分区布局 |
+| 分区刷写 | 分区镜像刷写、备份/恢复、文件管理（含文件夹递归复制，跳过 socket 等特殊文件）适配非 A/B + 动态分区（super 无 `system_ext`） |
+| 振动 | 经 `/sys/class/leds/vibrator` 驱动马达，长按、键盘等触感触发点已接通（未在真机上逐项验证强度） |
+| fastbootd | 进入 fastboot 前先拉起 boot HAL 与 health HAL（原厂 init 规则要求 `recovery.fastboot_mode=1`），并带断连诊断日志；media15 真机测试未再出现连接一会就断开。刷机兜底仍可用 bootloader fastboot |
+| 其他 | 弹窗阴影修复、设置搜索滚动优化、MTP 大文件传输修复（63 KiB 分块）、ADB/MTP 开关、日志导出、壁纸与桌面等 skyward-extra 功能保留 |
+
+### 构建与测试（PD2031）
+
+通用构建步骤见下文「构建」一节；PD2031 额外注意：
+
+- **ramdisk 硬上限 67,108,864 B（64 MiB）**：ramdisk 地址 `0x47c80000` 到 tags 地址 `0x4bc80000` 只有 64 MiB，超限会截断 ramdisk 尾部文件、开机卡 logo。每次交付前必须检查 ramdisk 大小并留出余量（近期构建约 61.3 MB，余量约 5.8 MB）。
+- 打包需要本地原厂 recovery dump 与 vivo AVB footer 做 hybrid 镜像，仓库里不含这些文件，也**不含**浏览器资源包分片与 `.img` 镜像。
+- **测试只用 `fastboot boot <镜像>` 临时启动，不要直接刷入 recovery 分区**，确认无误后再考虑刷入；出问题重启即回到原 recovery。
+- 解密测试时正确密码只输一次：gatekeeper 有失败次数限流，反复输错会被锁定更久。
+
+### 已知限制
+
+- **声音未解决（实验中）**：fastboot boot 时 LK 不加载 ADSP，声卡不注册；内核二进制补丁实验（让 ADSP 内存失败非致命）已打包，但扬声器出声**尚未在真机上证实**，音乐应用界面也未接通音频。不要指望当前版本有声音。
+- 浏览器资源包依赖首次联网下载；Gitee 托管与镜像速度以真机日志为准。
+- 仅适配 Android 10 原厂系统；刷入其他版本系统（如 Android 12 GSI）后解密等功能需要重新适配，未验证。
+- 双系统、在线更新等上游功能在本机型上未做完整验证。
+
+
 ## Features
 
 ### Dual boot
