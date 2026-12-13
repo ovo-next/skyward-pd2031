@@ -728,9 +728,31 @@ fn open_user_files<K: Decryptor + ?Sized>(
         .join("current");
     let stored =
         StoredKey::load(&dir).with_context(|| format!("read the key in {}", dir.display()))?;
-    let raw = stored
-        .unwrap(Unwrap::<K>::Secret(&file_secret))
-        .with_context(|| format!("unwrap the key in {}", dir.display()))?;
+    // Removing the screen lock does not leave the CE key wrapped with
+    // the synthetic password's secret: vold clears the key's
+    // authentication, rewrapping it under an empty secret, while the
+    // protector that remains is enrolled against the default
+    // credential and still opens to a synthetic password. Unwrapping
+    // with that password's secret then fails on a phone with no lock,
+    // even though every step before it succeeded. The wrapping is
+    // authenticated, so trying the empty secret after the derived one
+    // can only open a key that was truly rewrapped that way; a phone
+    // with a lock keeps the derived secret and never reaches it.
+    let raw = match stored.unwrap(Unwrap::<K>::Secret(&file_secret)) {
+        Ok(raw) => raw,
+        Err(derived) => match stored.unwrap(Unwrap::<K>::Secret(&[])) {
+            Ok(raw) => {
+                let _ = skyward_sys::kmsg(&format!(
+                    "decrypt: user {user} CE key was wrapped with no credential secret (lock removed)"
+                ));
+                raw
+            }
+            Err(_) => {
+                return Err(derived)
+                    .with_context(|| format!("unwrap the key in {}", dir.display()));
+            }
+        },
+    };
     let raw = match wrapped {
         true => service
             .ephemeral_storage_key(&raw)

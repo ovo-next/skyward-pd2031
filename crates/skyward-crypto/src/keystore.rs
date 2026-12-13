@@ -292,6 +292,29 @@ mod tests {
         );
     }
 
+    /// Removing the screen lock makes vold clear the CE key's
+    /// authentication: the key is rewrapped bound to its directory
+    /// alone, with an empty secret, while a synthetic password still
+    /// exists behind the default credential. That key opens with the
+    /// empty secret and not with the synthetic password's.
+    #[test]
+    fn a_key_whose_authentication_was_cleared_opens_with_no_secret() {
+        let key = [0x5Au8; 64];
+        let blob = [9u8; 256];
+        let hash = hash_with_prefix(SECDISCARDABLE_PREFIX, &blob);
+        let s = stored(&blob, wrap(&hash, &[5; NONCE_BYTES], &key));
+        assert!(
+            s.unwrap(Unwrap::<NoService>::Secret(b"the synthetic password's secret"))
+                .is_err(),
+            "the derived secret no longer opens it"
+        );
+        assert_eq!(
+            s.unwrap(Unwrap::<NoService>::Secret(&[])).unwrap(),
+            key.to_vec(),
+            "the empty secret does"
+        );
+    }
+
     #[test]
     fn a_wrong_secret_is_refused_rather_than_giving_a_key() {
         let blob = [7u8; 256];
