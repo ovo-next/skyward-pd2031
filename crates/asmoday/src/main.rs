@@ -29,7 +29,6 @@ fn stderr_to_file() -> bool {
     use std::os::unix::io::AsRawFd;
     let _ = std::fs::create_dir_all(skyward_sys::RUN);
     match std::fs::OpenOptions::new()
-        .write(true)
         .create(true)
         .append(true)
         .open(skyward_sys::ASMODAY_LOG)

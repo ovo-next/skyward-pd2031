@@ -4333,11 +4333,7 @@ impl Pages<'_> {
             return String::new();
         };
         let lang = self.app.state.lang;
-        let pct = if w.total > 0 {
-            (w.done * 100 / w.total).min(100)
-        } else {
-            0
-        };
+        let pct = (w.done * 100).checked_div(w.total).unwrap_or(0).min(100);
         match w.phase {
             Phase::Checking => lang.pick(tri("正在检查 /data 和已下载的部分…", "正在檢查 /data 和已下載的部分…", "Checking /data and what is already downloaded…")).to_string(),
             // Several chunks download at once, so the count is
@@ -4669,7 +4665,7 @@ impl Pages<'_> {
                     Ok(())
                 })();
                 match set {
-                    Ok(()) => self.app.report(&l.pick(WALLPAPER_SET).to_string(), now),
+                    Ok(()) => self.app.report(l.pick(WALLPAPER_SET), now),
                     Err(e) => self
                         .app
                         .report(&format!("{}: {e:#}", l.pick(WALLPAPER_NOT_SET)), now),

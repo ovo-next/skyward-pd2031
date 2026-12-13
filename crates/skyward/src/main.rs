@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 mod backup;
 mod crash;
 #[cfg(target_os = "android")]
+#[allow(clippy::redundant_closure)]
 mod decrypt;
 #[cfg(target_os = "android")]
 mod filework;
@@ -24,6 +25,7 @@ mod keys;
 mod merge;
 mod paniclog;
 #[cfg(target_os = "android")]
+#[allow(clippy::redundant_closure)]
 mod partwork;
 #[cfg(target_os = "android")]
 mod pty;
@@ -58,6 +60,7 @@ mod updates;
 #[cfg(any(target_os = "android", test))]
 mod waveform;
 #[cfg(target_os = "android")]
+#[allow(clippy::redundant_closure)]
 mod wipe;
 // The WPE browser's checking, unpacking and result-reading are
 // plain file work, tried on a computer; only its download and
