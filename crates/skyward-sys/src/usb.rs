@@ -106,8 +106,16 @@ pub fn switch(config: &str, timeout: Duration) -> Result<()> {
 /// on PD2031 left sys.usb.state at "none" (2026-12-13, media18-20):
 /// the daemon was crash-looping at load (init.svc.fastbootd=restarting
 /// in ovo's log) because its A12 libbase/protobuf symbols are absent
-/// from the A10 ramdisk libs — fixed by shipping those two libs in
-/// fox-fbd. Binding also waits on sys.usb.ffs.ready in init's rule,
+/// from the A10 ramdisk libs — shipping those two libs in fox-fbd
+/// (media21) was not enough: ovo's media22 log shows the next linker
+/// fatal, cannot locate _Unwind_Resume@LIBC_R, and a version-aware
+/// closure found exactly 3 missing versioned symbols (that plus
+/// getfilecon/setfscreatecon@LIBSELINUX_R in fox libfs_mgr). Media23
+/// therefore ships the whole OrangeFox A12 runtime for this daemon
+/// only (libc/libc++/libm/libdl/ld-android/libselinux + linker64 in
+/// fox-fbd, service execs via that linker64 because the A10 linker
+/// ignores DT_RELR); closure is then 40 libs, 0 missing. Binding
+/// also waits on sys.usb.ffs.ready in init's rule,
 /// and OrangeFox's own v24-v28 notes prove that gate can deadlock on
 /// this phone: after config=none unbinds the gadget, fastbootd's ep0
 /// open may wait for the gadget to be re-bound before it can write
