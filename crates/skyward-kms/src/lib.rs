@@ -1515,10 +1515,10 @@ mod scanout {
             let mut req = atomic::AtomicModeReq::new();
             for &(plane, fb_prop) in &self.planes {
                 req.add_property(plane, fb_prop, property::Value::Framebuffer(None));
-                if let Ok(props) = Props::read(&self.card, plane) {
-                    if let Ok(crtc_prop) = props.handle("CRTC_ID") {
-                        req.add_property(plane, crtc_prop, property::Value::CRTC(None));
-                    }
+                if let Ok(props) = Props::read(&self.card, plane)
+                    && let Ok(crtc_prop) = props.handle("CRTC_ID")
+                {
+                    req.add_property(plane, crtc_prop, property::Value::CRTC(None));
                 }
             }
             req.add_property(self.crtc, self.active, property::Value::Boolean(false));
