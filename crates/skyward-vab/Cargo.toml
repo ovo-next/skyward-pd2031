@@ -1,0 +1,22 @@
+[package]
+name = "skyward-vab"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+prost = "0.14.4"
+skyward-block = { path = "../skyward-block" }
+skyward-lp = { path = "../skyward-lp" }
+
+# The snapshot locks are the kernel's: libc is the phone's, listed among
+# the phone's.
+[target.'cfg(not(windows))'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+skyward-binder = { path = "../skyward-binder" }

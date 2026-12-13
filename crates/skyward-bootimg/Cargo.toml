@@ -1,0 +1,24 @@
+[package]
+name = "skyward-bootimg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+abootimg-oxide = "0.5.2"
+anyhow = { workspace = true }
+cpio = "0.4.1"
+flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] }
+lz4_flex = "0.14.0"
+
+# A ramdisk keeps the owner, modes and times of what it holds, which only
+# a Unix-like system writes back: libc is the phone's, listed among the
+# phone's.
+[target.'cfg(not(windows))'.dependencies]
+libc = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3.27.0"

@@ -1,0 +1,133 @@
+# vivo Y73s (PD2031 / V2031A) — Skyward device configuration.
+#
+# DRAFT for the packing rehearsal (Phase 1/2, 2026-12-06). Values marked
+# TODO are unconfirmed; nothing here is guessed as a fact. WLAN and the
+# TEE bring-up are NOT exercised by the display+touch proof of concept.
+# There is no vivo OTA package, so [stock] is omitted on purpose: the
+# stock recovery is a local dump (dumps/stock_recovery_pd2031.img,
+# SHA-256 e1e6231977ea7418401459e9a8d7eb65847f5a995c2b47b4c5efa0aac12de58b,
+# build PD2031_A_5.12.1) and the packer's `stock` subcommand cannot be used.
+
+[device]
+codename = "pd2031"
+brand = "vivo"
+model = "vivo Y73s"
+ab = false
+# The bootloader knows no download mode: EDL is Qualcomm's, and a MediaTek
+# phone has no `reboot,edl` to enter.
+edl = false
+soc = { hans = "天玑720", hant = "天璣720", en = "Dimensity 720" }
+# = PD2031_A_5.12.1 in stock prop.default. TODO: confirm which property
+# Skyward should read (alternative: ro.build.version.incremental).
+os_version_prop = "ro.vivo.system.product.version"
+
+[display]
+width = 1080
+height = 2400
+density = 480
+corner_radius = 0
+
+[modules]
+sources = ["vendor"]
+# Only wmt_drv loads at boot: the loader and launcher bring the WMT chip
+# up, and the wifi modules load at WLAN-on time, once
+# vendor.connsys.driver.ready=yes (init.recovery.wifi.rc order).
+# Goodix touch is built into the kernel. modules.dep (generated from the
+# stock modules' modinfo depends) ships in the ramdisk at
+# vendor/lib/modules/modules.dep; without it no module loads at all.
+load = ["wmt_drv"]
+
+[partitions]
+mounted = ["persist"]
+
+# WMT bring-up, normal boot (init_connectivity.rc + init.wmt_drv.rc +
+# init.wlan_drv.rc). The insmod steps and the
+# vendor.connsys.driver.ready=yes trigger live in [modules]/[wlan]
+# handling, not here. In the recovery ramdisk these two live in
+# /system/bin, not /vendor/bin.
+[[service]]
+path = "/system/bin/wmt_loader"
+oneshot = true
+# Best-effort: the loader powers and detects the WMT chip, and it may end
+# badly where the chip is not up yet — but that must not hold up the rest
+# of bring-up. The phone's keys start after these services, and a failed
+# loader would otherwise keep the key service from ever starting (the
+# Decrypt page then shows the key service was not reached) and leave the
+# WLAN worker waiting on a driver.ready the loader never set. The WLAN
+# worker reports the failure at WLAN-on time if the chip never came up.
+optional = true
+# Runs as root, as the stock recovery runs it (init.recovery.wifi.rc has
+# no `user` line for wmtLoader): the loader must open /dev/wmtdetect, and
+# the recovery's own ueventd.rc has no rule for that node, so devtmpfs
+# leaves it 0600 root:root. As `system` (the stock *system's* user, where
+# the vendor ueventd.rc hands the node to system) the open fails with
+# EACCES and the loader spins forever in its open-retry loop — "Can't
+# open device node(/dev/wmtdetect)" — which is the a2 WiFi failure. The
+# module loads fine (finit_module OK, device_create OK); only the open
+# is refused. Do NOT put a user back here without a ueventd rule for
+# /dev/wmtdetect in the recovery ramdisk.
+
+[[service]]
+path = "/system/bin/wmt_launcher"
+# The launcher downloads its chip's firmware from the folder -p names.
+# That folder is staged in /etc/firmware before the partitions are
+# mounted: the vendor partition mounts over /vendor, and the recovery's
+# own firmware under /vendor/firmware is under it, while the partition's
+# own folder of that name holds only touch firmware.
+args = ["-p", "/etc/firmware/", "-o", "1"]
+# Runs as root, as the stock recovery runs it (init.recovery.wifi.rc has
+# no `user` line for conn_launcher) — same reason as wmt_loader above:
+# the nodes it talks to are 0600 root:root in the recovery, and the
+# stock *system's* `system` user only works there because the vendor
+# ueventd.rc hands those nodes to system.
+
+# TEE bring-up is NOT a [[service]] here: Skyward's programs::secure must
+# gain a Trustonic branch (persist mount -> mobicore, trustonic.rc, 23
+# trustlets, class core, priority -20 -> wait /dev/mobicore ->
+# vendor.keymaster-4-0-trustonic (early_hal) + vendor.gatekeeper-1-0 (hal)).
+
+[wlan]
+modules = ["wmt_drv", "wmt_chrdev_wifi", "wlan_drv_gen4m"]
+# Powers on the WiFi function: the system does this via
+# wmtwifi.power.enable=true -> write /dev/wmtWifi 1, and the recovery
+# never sets that property, so without this the wlan driver never
+# initializes the chip and no wlan0 appears. Written after the modules
+# load (wmt_chrdev_wifi.ko creates /dev/wmtWifi) and before the wlan0 wait.
+writes = [{ path = "/dev/wmtWifi", value = "1" }]
+interface = "wlan0"
+# The stock recovery carries its supplicant in /system/bin, not
+# /vendor/bin/hw.
+supplicant = "/system/bin/wpa_supplicant"
+# Hands the driver its NVRAM (its MAC address among it) once the driver
+# is up, as init.recovery.wifi.rc starts it on
+# vendor.connsys.driver.ready=yes. Reads /data/vendor/nvramwifi and
+# writes it to the driver over /dev/wmtWifi; without decrypted /data it
+# falls back to a CID-derived MAC.
+assistant = "/system/bin/wlan_assistant"
+# The wlan driver asks the kernel's firmware loader for its RAM code; the
+# loader looks in /lib/firmware, so the file is staged in /etc/firmware
+# and /lib/firmware is linked there before the partitions are mounted.
+# The path below is where the file lives in the recovery image: prepare()
+# stages the whole folder it is in (/vendor/firmware) to /etc/firmware
+# before the vendor partition mounts over /vendor and hides it, and the
+# WLAN worker then finds the file already in place. The other firmware
+# files (soc2_0_patch_mcu/ram_mcu/ram_bt/ram_wifi, WMT_SOC.cfg) are
+# downloaded by wmt_launcher itself from the same staged folder. (Do not
+# point the path at /etc/firmware: the staging step reads the folder the
+# path names, so it would stage the folder onto itself and copy nothing.)
+firmware = [{ name = "WIFI_RAM_CODE_soc2_0_3c_1.bin", path = "/vendor/firmware/WIFI_RAM_CODE_soc2_0_3c_1.bin" }]
+# HIDL android.hardware.wifi.supplicant@1.0/1.1/1.2::ISupplicant. TODO:
+# confirm which minor version the running system registers.
+service = "android.hardware.wifi.supplicant@1.0::ISupplicant/default"
+# TODO: confirm a captive-portal probe host for this phone; the AOSP
+# default is used as a placeholder, not a measured value.
+probe = "http://connectivitycheck.gstatic.com/generate_204"
+
+# [update] — no vivo server; omitted (GitHub self-update only, phase 5).
+# MT6853 PMIC vibrator (mediatek,vibrator): the leds-class node the
+# stock recovery's own vibrate() writes — duration ms, then activate.
+[haptics]
+leds = "/sys/class/leds/vibrator"
+# [backup] efs — TODO: PD2031 modem/NVRAM partitions (confirm from fstab).
+# [backup] data_skipped — TODO: vivo TEE/fingerprint paths under /data/vendor.
+# [wipe] logs — TODO: vivo log paths under /data.
