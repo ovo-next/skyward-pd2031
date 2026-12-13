@@ -1,0 +1,2775 @@
+/* media10 audio probe (vivo PD2031 recovery, extra-web).
+ * Media9 device evidence (run_1_dbw4.log): ko_candidates=0,
+ * card_after=0, hal_alive=0. Platform: sound (mediatek,mt6853-
+ * mt6359-sound) driver=NONE, snd_audio_dsp driver=NONE,
+ * 10800000.adsp_core0 driver=NONE, 11212000.audio_sram driver=NONE;
+ * mt6853-afe-pcm bound mt6853-audio, mt6359_snd bound mt6359-sound,
+ * adsp_common bound. Bind writes: sound->mt6359-sound errno19,
+ * sound->mt6853-mt6359 errno19, adsp_core0->adsp_core0 errno19,
+ * snd_audio_dsp->snd_audio_dsp errno19 -- so those driver dirs DO
+ * exist in-kernel. snd_audio_dsp probe actually ran (dai_dsp_
+ * register, audio_task_*_dai DAIs registered) then
+ * "adsp_get_reserve_mblock va_start is NULL" x4 + "get buffer id =
+ * 0is not get": probe returns -ENODEV after DAI registration,
+ * consistent with the ADSP reserved-memory mblock never being set
+ * up in recovery. devices_deferred absent although debugfs IS
+ * mounted (/sys/kernel/debug/asoc/{platforms,dais,codecs} exist as
+ * files). HAL service exited status=1: library
+ * "android.hardware.bluetooth.audio@2.0.so" not found (32-bit
+ * LD_LIBRARY_PATH did not cover wherever it lives).
+ * Media10 therefore proves, with names/errnos: (1) which platform
+ * drivers exist in-kernel, (2) devices_deferred + asoc debugfs
+ * contents (mount debugfs if needed), (3) DT sound/adsp_core0/
+ * snd_audio_dsp nodes + phandle targets + reserved-memory ADSP
+ * region, (4) ordered bind experiment adsp_core0 -> audio_sram ->
+ * snd_audio_dsp -> sound with driver_override retry using only the
+ * intended driver per device, card check after each step,
+ * (5) adsp/scp misc+dev nodes and full /vendor/firmware listing.
+ * VERDICT distinguishes (a) driver absent from kernel, (b) driver
+ * present but probe -ENODEV (adsp mblock / reserved-memory),
+ * (c) deferred probe. No beep/sound is expected until a card
+ * registers; if the bind sequence yields a card, the existing
+ * mixer-route + tinyalsa PCM path below fires unchanged.
+ *
+ * media9 audio probe (vivo PD2031 recovery, extra-web).
+ * Media8 device evidence (run_0_j1t3.log): /proc/asound/cards =
+ * "--- no soundcards ---", /dev/snd only seq+timer, mixer_open(0)
+ * ENOENT, every PCM dev ENOENT, and the audio HAL service died
+ * instantly because the 64-bit libwpe_shim.so was LD_PRELOADed into
+ * the 32-bit /vendor/bin/hw/android.hardware.audio@5.0-service-
+ * mediatek. audio.primary.mt6853.so itself dlopens fine (2,269,280 B,
+ * HMI present) -- userspace HAL is not the blocker; the kernel ASoC
+ * card never registers in recovery. Local dumps agree: the only
+ * vendor .ko files are bt/fmradio/fpsgo/gps/met/wlan/wmt, i.e. audio
+ * is almost certainly built-in (=y) and something it waits on (SCP /
+ * ADSP firmware, codec/SmartPA probe, deferred probe) never completes
+ * in the recovery init environment. Stock init.mt6853.rc references
+ * /dev/audio_ipi, /dev/audio_scp, /dev/scp, /dev/adsp{,_0,_1} and
+ * SmartPA rt5509_param.0/1, so those are first-class probe targets.
+ *
+ * This round therefore (a) inventories the kernel side decisively --
+ * module dirs + modules.load/dep, /proc/modules, platform/i2c/spi
+ * devices + driver + DT compatible, deferred-probe list, firmware
+ * dirs, firmware_class search path, vendor/system init rc audio
+ * lines, dmesg/kmsg audio lines, props -- and (b) attempts bounded
+ * init when no card exists: stage matching firmware into the
+ * standard search paths where missing+writable, point
+ * firmware_class at /vendor/firmware, insmod audio .ko candidates in
+ * modules.dep dependency order (forked, per-module timeout, stop
+ * chain on failure), uevent/bind retry for driverless audio platform
+ * devices, then re-check cards and mknod any missing /dev/snd nodes
+ * (media8 bug: seq+timer existing suppressed mknod entirely).
+ * Mixer route + PCM sine run only if a card actually appears.
+ * HAL spawn: LD_PRELOAD is always stripped (never preload the 64-bit
+ * shim into a possibly-32-bit service); ELF class is read from the
+ * binary and LD_LIBRARY_PATH is ordered 32-bit-first for ELF32.
+ * If the card is still absent after module/firmware init, the HAL is
+ * spawned BEFORE mixer/PCM and cards are re-checked, in case HAL
+ * init is what boots the audio DSP.
+ *
+ * Bounds: launcher kills us at 15 s, so phases check a soft deadline
+ * and optional work (HAL dlopen, second dmesg) is skipped late.
+ * Every line is "audio-probe:" on stderr (lands in run.log).
+ * Init writes are gated on a device marker (/vendor/etc present) so
+ * qemu/host smoke runs can never touch host sysfs.
+ *
+ * Env gates: WPE_AUDIO_PROBE_SINE=0   skip audible sine
+ *            WPE_AUDIO_PROBE_HAL=0    skip HAL service spawn
+ *            WPE_AUDIO_PROBE_ROUTE=0  skip mixer route writes
+ *            WPE_AUDIO_PROBE_INIT=0   skip fw staging/bind/insmod
+ *            WPE_AUDIO_PROBE_INSMOD=0 skip insmod only
+ * Build: src/build.sh audio section (NDK clang, -I devel/include,
+ *        devel/lib/libtinyalsa.a, -ldl -lm). */
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <math.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/sysmacros.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <tinyalsa/mixer.h>
+#include <tinyalsa/pcm.h>
+
+static void logf_(const char *fmt, ...) {
+    va_list ap; va_start(ap, fmt);
+    fputs("audio-probe: ", stderr);
+    vfprintf(stderr, fmt, ap);
+    fputc('\n', stderr);
+    fflush(stderr);
+    va_end(ap);
+}
+static int env_off(const char *name) {
+    const char *v = getenv(name);
+    return v && (!strcmp(v, "0") || !strcasecmp(v, "off"));
+}
+/* Result files: /data/wpe when the bundle dir exists (browser run),
+ * else /tmp (ramdisk run from Skyward before decrypt). */
+static const char *result_dir(void) {
+    static const char *dir;
+    if (!dir) {
+        struct stat st;
+        dir = (stat("/data/wpe", &st) == 0 && S_ISDIR(st.st_mode))
+                  ? "/data/wpe" : "/tmp";
+    }
+    return dir;
+}
+static void result_path(char *out, size_t sz, const char *name) {
+    snprintf(out, sz, "%s/%s", result_dir(), name);
+}
+static const char *result_path_buf(const char *name) {
+    static char buf[256];
+    result_path(buf, sizeof(buf), name);
+    return buf;
+}
+static long long now_ms(void) {
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000LL + ts.tv_nsec / 1000000;
+}
+static long long g_t0;
+static long long elapsed_ms(void) { return now_ms() - g_t0; }
+static int name_has(const char *s, const char *needle) {
+    return s && strcasestr(s, needle) != NULL;
+}
+static int contains_any(const char *s, const char *const *needles) {
+    for (int i = 0; needles && needles[i]; i++)
+        if (name_has(s, needles[i])) return 1;
+    return 0;
+}
+/* Needles that mark a name/line as audio-kernel relevant. "dsp" and
+ * "afe" are MTK audio-DSP / audio-front-end terms; rt5509 is the
+ * SmartPA named in stock init.mt6853.rc. */
+static const char *const kAudioNeedles[] = {
+    "audio", "asoc", "codec", "mt6359", "mt635", "rt5509", "scp",
+    "adsp", "afe", "snd", "sound", "smartpa", "audsys", "i2s",
+    "tfa98", "speaker", "register_card", NULL
+};
+static const char *const kKoNeedles[] = {
+    "audio", "asoc", "codec", "mt6359", "rt5509", "scp", "adsp",
+    "afe", "snd", "sound", "smartpa", "audsys", "dsp", NULL
+};
+static const char *const kFwNeedles[] = {
+    "audio", "scp", "adsp", "codec", "rt5509", "dsp", "afe",
+    "mt6359", "smartpa", NULL
+};
+
+/* Run fn in a forked child; kill after timeout_ms. Returns child exit
+ * status, or -2 on timeout, -1 on fork failure. */
+static int fork_timeout(const char *label, void (*fn)(void), int timeout_ms) {
+    pid_t pid = fork();
+    if (pid < 0) { logf_("%s fork FAILED %s", label, strerror(errno)); return -1; }
+    if (pid == 0) { fn(); fflush(stderr); _exit(0); }
+    long long t0 = now_ms();
+    for (;;) {
+        int st; pid_t w = waitpid(pid, &st, WNOHANG);
+        if (w == pid) {
+            int rc = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+            logf_("%s child pid=%d exit=%d sig=%d after %lld ms", label,
+                  (int)pid, rc, WIFSIGNALED(st) ? WTERMSIG(st) : 0,
+                  now_ms() - t0);
+            return rc;
+        }
+        if (now_ms() - t0 > timeout_ms) {
+            kill(pid, SIGKILL); waitpid(pid, NULL, 0);
+            logf_("%s child pid=%d TIMEOUT %d ms, killed", label,
+                  (int)pid, timeout_ms);
+            return -2;
+        }
+        usleep(50000);
+    }
+}
+
+
+/* Allocation-free dir/file iteration. Bionic scudo's heap mmap uses
+ * PROT_MTE/BTI flags qemu-user rejects (EINVAL), so under qemu every
+ * malloc fails and stdio open of an existing file aborts in new[] --
+ * media9's first smoke died exactly there on /proc/cmdline. On
+ * device the heap works, but a probe that must never crash the
+ * launcher is better off with zero heap churn anyway. Static pools:
+ * dir nesting is at most 1 deep here, file nesting (modules.dep DFS)
+ * at most 7. */
+typedef struct {
+    int fd, pos, len, inuse;
+    char buf[8192];
+    struct dirent ent;
+} ap_dir;
+static ap_dir g_dirs[4];
+static ap_dir *ap_opendir(const char *path) {
+    int fd = open(path, O_RDONLY | O_DIRECTORY);
+    if (fd < 0) return NULL;
+    for (int i = 0; i < 4; i++) {
+        if (g_dirs[i].inuse) continue;
+        g_dirs[i].fd = fd; g_dirs[i].pos = 0; g_dirs[i].len = 0;
+        g_dirs[i].inuse = 1;
+        return &g_dirs[i];
+    }
+    close(fd); errno = ENOMEM; return NULL;
+}
+static struct dirent *ap_readdir(ap_dir *d) {
+    for (;;) {
+        if (d->pos >= d->len) {
+#ifdef SYS_getdents64
+            long n = syscall(SYS_getdents64, d->fd, d->buf,
+                             sizeof(d->buf));
+#else
+            long n = -1;
+#endif
+            if (n <= 0) return NULL;
+            d->len = (int)n; d->pos = 0;
+        }
+        /* struct linux_dirent64: ino64, off64, reclen u16, type u8 */
+        unsigned short reclen;
+        memcpy(&reclen, d->buf + d->pos + 16, 2);
+        const char *name = d->buf + d->pos + 19;
+        d->pos += reclen;
+        if (reclen < 20) continue;
+        snprintf(d->ent.d_name, sizeof(d->ent.d_name), "%s", name);
+        return &d->ent;
+    }
+}
+static void ap_closedir(ap_dir *d) {
+    if (!d) return;
+    close(d->fd); d->inuse = 0;
+}
+typedef struct {
+    int fd, pos, len, inuse;
+    char buf[4096];
+} ap_file;
+static ap_file g_files[8];
+static ap_file *ap_fopen_r(const char *path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return NULL;
+    for (int i = 0; i < 8; i++) {
+        if (g_files[i].inuse) continue;
+        g_files[i].fd = fd; g_files[i].pos = 0; g_files[i].len = 0;
+        g_files[i].inuse = 1;
+        return &g_files[i];
+    }
+    close(fd); errno = ENOMEM; return NULL;
+}
+static char *ap_fgets(char *out, int sz, ap_file *f) {
+    int o = 0;
+    while (o < sz - 1) {
+        if (f->pos >= f->len) {
+            ssize_t n = read(f->fd, f->buf, sizeof(f->buf));
+            if (n <= 0) break;
+            f->len = (int)n; f->pos = 0;
+        }
+        char c = f->buf[f->pos++];
+        out[o++] = c;
+        if (c == '\n') break;
+    }
+    if (o == 0) return NULL;
+    out[o] = 0;
+    return out;
+}
+static void ap_fclose(ap_file *f) {
+    if (!f) return;
+    close(f->fd); f->inuse = 0;
+}
+
+static void dump_file(const char *path, int max_lines) {
+    ap_file *f = ap_fopen_r(path);
+    if (!f) { logf_("cat %s absent (%s)", path, strerror(errno)); return; }
+    char line[512]; int n = 0;
+    while (n < max_lines && ap_fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\n")] = 0;
+        logf_("%s| %s", path, line);
+        n++;
+    }
+    ap_fclose(f);
+    if (n == 0) logf_("%s empty", path);
+}
+static int exists_path(const char *path) {
+    struct stat st;
+    return lstat(path, &st) == 0;
+}
+static int read_first_line(const char *path, char *buf, size_t sz) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    ssize_t n = read(fd, buf, sz - 1);
+    close(fd);
+    if (n < 0) return -1;
+    buf[n] = 0;
+    buf[strcspn(buf, "\n")] = 0;
+    return 0;
+}
+/* ELF class: 1=32-bit, 2=64-bit, 0=unreadable/not ELF. */
+static int elf_class(const char *path, int *machine) {
+    unsigned char h[20] = {0};
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, h, sizeof(h));
+    close(fd);
+    if (n < 20 || memcmp(h, "\177ELF", 4) != 0) return 0;
+    if (machine) *machine = h[18] | (h[19] << 8);
+    return h[4];
+}
+
+/* List dir entries whose name contains any needle (NULL = all). */
+static int list_matching_cap(const char *dir, const char *const *needles,
+                             int cap) {
+    ap_dir *d = ap_opendir(dir);
+    if (!d) { logf_("ls %s absent (%s)", dir, strerror(errno)); return 0; }
+    int hits = 0, total = 0; struct dirent *e;
+    while ((e = ap_readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        total++;
+        if (needles && !contains_any(e->d_name, needles)) continue;
+        if (hits < cap) {
+            char path[1024]; struct stat st;
+            snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
+            int ok = stat(path, &st) == 0;
+            logf_("ls %s size=%lld mode=%o", path,
+                  ok ? (long long)st.st_size : -1LL,
+                  ok ? (st.st_mode & 07777) : 0);
+        }
+        hits++;
+    }
+    ap_closedir(d);
+    if (!hits) logf_("ls %s no matching entries (total=%d)", dir, total);
+    else if (hits > cap)
+        logf_("ls %s ... %d matching truncated at %d (total=%d)",
+              dir, hits, cap, total);
+    else logf_("ls %s matching=%d total=%d", dir, hits, total);
+    return hits;
+}
+static int list_matching(const char *dir, const char *const *needles) {
+    return list_matching_cap(dir, needles, 60);
+}
+
+/* Grep a file for any needle; returns matching lines logged. */
+static int grep_file_multi(const char *path, const char *const *needles,
+                           int max_lines) {
+    ap_file *f = ap_fopen_r(path);
+    if (!f) return 0;
+    char line[1024]; int n = 0;
+    while (n < max_lines && ap_fgets(line, sizeof(line), f)) {
+        if (!contains_any(line, needles)) continue;
+        line[strcspn(line, "\n")] = 0;
+        logf_("grep %s| %.300s", path, line);
+        n++;
+    }
+    ap_fclose(f);
+    return n;
+}
+static void grep_file(const char *path, const char *needle, int max_lines) {
+    const char *nd[] = { needle, NULL };
+    grep_file_multi(path, nd, max_lines);
+}
+
+static int g_snd_nodes, g_mixer_ctls, g_route_set, g_pcm_dev = -1;
+static int g_pcm_card = -1, g_pcm_write_rc = -999, g_hal_alive;
+static int g_card_before = -1, g_card_after = -1, g_hal_elf;
+static int g_ko_candidates, g_insmod_ok, g_insmod_fail, g_fw_staged;
+static int g_dmesg_hits, g_hal_spawned;
+/* media10 machine-driver verdict state. drv_* = driver dir present
+ * in /sys/bus/platform/drivers (-1 unknown, 0 absent, 1 present);
+ * bind_*_errno = errno of the ordered bind experiment (0 = bound
+ * or already bound, -1 = not attempted); deferred_audio = audio
+ * lines in devices_deferred (-1 = file absent); rsv_adsp =
+ * reserved-memory node matching adsp/scp (-1 unknown); mblock_null
+ * = "adsp_get_reserve_mblock va_start is NULL" dmesg hits. */
+static int g_drv_machine = -1, g_drv_adsp_core0 = -1;
+static int g_drv_snd_dsp = -1, g_drv_sram = -1;
+static int g_bind_sound_errno = -1, g_bind_adsp_errno = -1;
+static int g_bind_snd_dsp_errno = -1, g_bind_sram_errno = -1;
+static int g_deferred_audio = -1, g_rsv_adsp = -1, g_mblock_null;
+/* media11 LK-injection verdict state. lk_load = live-DT
+ * adsp_common "load" prop value (-1 absent/unreadable, else the
+ * u32); lk_sysram = adsp_core0 "sysram" prop present+nonzero
+ * (0 absent/zero, 1 present, -1 unknown); tfa_bound = tfa9894
+ * i2c device bound to a driver (0 no, 1 yes, -1 not found);
+ * usb_audio_drv = snd-usb-audio driver dir present;
+ * machine_fail/adsp_disable = dmesg hit counts for
+ * "snd_soc_register_card fail" / "adsp disable". */
+static int g_lk_load = -1, g_lk_sysram = -1, g_tfa_bound = -1;
+static int g_usb_audio_drv = -1, g_machine_fail, g_adsp_disable;
+
+/* Number of ALSA cards per /proc/asound/cards (lines starting with a
+ * digit); -1 if unreadable, 0 for "--- no soundcards ---". */
+static int card_count(void) {
+    ap_file *f = ap_fopen_r("/proc/asound/cards");
+    if (!f) return -1;
+    char line[512]; int n = 0;
+    while (ap_fgets(line, sizeof(line), f))
+        if (line[0] >= '0' && line[0] <= '9') n++;
+    ap_fclose(f);
+    return n;
+}
+static int sys_card_count(void) {
+    ap_dir *d = ap_opendir("/sys/class/sound");
+    if (!d) return -1;
+    int n = 0; struct dirent *e;
+    while ((e = ap_readdir(d)) != NULL)
+        if (!strncmp(e->d_name, "card", 4)) n++;
+    ap_closedir(d);
+    return n;
+}
+static void dump_cards(const char *label) {
+    logf_("cards[%s] proc_cards=%d sys_cards=%d elapsed=%lld ms", label,
+          card_count(), sys_card_count(), elapsed_ms());
+    dump_file("/proc/asound/cards", 10);
+    dump_file("/proc/asound/pcm", 20);
+}
+/* Poll up to wait_ms for a card to appear; returns final count. */
+static int wait_card(int wait_ms, const char *label) {
+    long long t0 = now_ms();
+    for (;;) {
+        int c = card_count();
+        if (c > 0) {
+            logf_("wait_card[%s] card appeared count=%d after %lld ms",
+                  label, c, now_ms() - t0);
+            return c;
+        }
+        if (now_ms() - t0 >= wait_ms) {
+            logf_("wait_card[%s] still no card after %lld ms (count=%d)",
+                  label, now_ms() - t0, c);
+            return c;
+        }
+        usleep(200000);
+    }
+}
+static int on_device(void) {
+    int fd = open("/vendor/etc", O_RDONLY | O_DIRECTORY);
+    if (fd < 0) return 0;
+    close(fd);
+    return 1;
+}
+
+static void inventory_userspace(void) {
+    static const char *audio_needles[] = { "audio", NULL };
+    static const char *lib_needles[] = { "tinyalsa", "libalsa", "opensles",
+                                         "aaudio", "audioutils", NULL };
+    g_snd_nodes = list_matching("/dev/snd", NULL);
+    dump_file("/proc/asound/cards", 20);
+    dump_file("/proc/asound/pcm", 30);
+    dump_file("/proc/asound/devices", 30);
+    dump_file("/proc/asound/version", 3);
+    list_matching("/sys/class/sound", NULL);
+    list_matching("/vendor/lib64/hw", audio_needles);
+    list_matching("/vendor/lib/hw", audio_needles);
+    list_matching("/vendor/bin/hw", audio_needles);
+    list_matching_cap("/vendor/lib64", lib_needles, 20);
+    list_matching_cap("/mnt/system/system/lib64", lib_needles, 20);
+    list_matching_cap("/product/lib64", lib_needles, 20);
+    static const char *etc_needles[] = { "mixer", "audio", NULL };
+    list_matching_cap("/vendor/etc", etc_needles, 40);
+    ap_dir *d = ap_opendir("/vendor/etc");
+    if (d) {
+        struct dirent *e;
+        while ((e = ap_readdir(d)) != NULL) {
+            if (!strcasestr(e->d_name, "mixer_paths")) continue;
+            char path[1024];
+            snprintf(path, sizeof(path), "/vendor/etc/%s", e->d_name);
+            grep_file(path, "speaker", 40);
+        }
+        ap_closedir(d);
+    }
+    grep_file("/vendor/etc/vintf/manifest.xml", "audio", 20);
+    grep_file("/vendor/etc/audio_policy_configuration.xml", "speaker", 20);
+}
+
+/* ---- kernel-side inventory -------------------------------------- */
+
+static const char *const kModuleDirs[] = {
+    "/vendor/lib/modules", "/vendor/lib64/modules", "/lib/modules",
+    "/system/lib/modules", "/odm/lib/modules",
+    "/vendor_dlkm/lib/modules", "/system_dlkm/lib/modules", NULL
+};
+static const char *const kFwDirs[] = {
+    "/vendor/firmware", "/lib/firmware", "/etc/firmware",
+    "/odm/firmware", "/system/etc/firmware", NULL
+};
+
+/* Matching platform devices, remembered for the bind retry. */
+#define MAX_PLAT 24
+static char g_plat[MAX_PLAT][256];
+static int g_plat_n;
+
+static void scan_bus_devices(const char *busdir, int remember) {
+    ap_dir *d = ap_opendir(busdir);
+    if (!d) {
+        logf_("ls %s absent (%s)", busdir, strerror(errno));
+        return;
+    }
+    int hits = 0, total = 0; struct dirent *e;
+    while ((e = ap_readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        total++;
+        if (!contains_any(e->d_name, kAudioNeedles)) continue;
+        hits++;
+        if (hits > 40) continue;
+        char path[1024], link[512] = {0}, modalias[256] = {0};
+        char compat[256] = {0};
+        snprintf(path, sizeof(path), "%s/%s/driver", busdir, e->d_name);
+        ssize_t ln = readlink(path, link, sizeof(link) - 1);
+        if (ln > 0) link[ln] = 0; else snprintf(link, sizeof(link), "NONE");
+        snprintf(path, sizeof(path), "%s/%s/modalias", busdir, e->d_name);
+        read_first_line(path, modalias, sizeof(modalias));
+        snprintf(path, sizeof(path), "%s/%s/of_node/compatible",
+                 busdir, e->d_name);
+        int fd = open(path, O_RDONLY);
+        if (fd >= 0) {
+            ssize_t n = read(fd, compat, sizeof(compat) - 1);
+            close(fd);
+            if (n > 0) {
+                compat[n] = 0;
+                for (ssize_t i = 0; i < n; i++)
+                    if (!compat[i]) compat[i] = ',';
+            }
+        }
+        const char *drv = strrchr(link, '/');
+        logf_("dev %s/%s driver=%s modalias=%s compatible=%s", busdir,
+              e->d_name, drv ? drv + 1 : link,
+              modalias[0] ? modalias : "-", compat[0] ? compat : "-");
+        if (remember && g_plat_n < MAX_PLAT)
+            snprintf(g_plat[g_plat_n++], 256, "%s", e->d_name);
+    }
+    ap_closedir(d);
+    logf_("dev %s matching=%d total=%d", busdir, hits, total);
+}
+
+/* ---- media10: machine-driver inventory -------------------------- */
+
+/* Write val to a sysfs file; log label + errno. Returns 0 or errno. */
+static int write_sysfs_logged(const char *label, const char *path,
+                              const char *val) {
+    int fd = open(path, O_WRONLY);
+    if (fd < 0) {
+        int e = errno;
+        logf_("%s open %s FAILED errno=%d %s", label, path, e,
+              strerror(e));
+        return e;
+    }
+    ssize_t w = write(fd, val, strlen(val));
+    int e = errno;
+    close(fd);
+    logf_("%s write %s <- '%s' rc=%zd errno=%d %s", label, path, val, w,
+          w < 0 ? e : 0, w < 0 ? strerror(e) : "ok");
+    return w < 0 ? e : 0;
+}
+static int driver_present(const char *name) {
+    char path[512];
+    snprintf(path, sizeof(path), "/sys/bus/platform/drivers/%s", name);
+    return exists_path(path) ? 1 : 0;
+}
+/* Bound driver basename for a platform device; 1 if bound. */
+static int bound_driver_name(const char *dev, char *buf, size_t sz) {
+    char path[512], link[512] = {0};
+    snprintf(path, sizeof(path), "/sys/bus/platform/devices/%s/driver",
+             dev);
+    ssize_t ln = readlink(path, link, sizeof(link) - 1);
+    if (ln <= 0) { snprintf(buf, sz, "NONE"); return 0; }
+    link[ln] = 0;
+    const char *base = strrchr(link, '/');
+    snprintf(buf, sz, "%s", base ? base + 1 : link);
+    return 1;
+}
+
+/* (1) Which audio-ish platform drivers exist in-kernel at all.
+ * Media9 bind writes proved mt6853-mt6359/adsp_core0/snd_audio_dsp
+ * dirs exist (errno19 came from match/probe, not a missing bind
+ * file); this lists them directly with bound-device counts. */
+static void list_platform_drivers(void) {
+    static const char *const nd[] = {
+        "audio", "sound", "adsp", "scp", "afe", "codec", "snd",
+        "mt6359", "sram", NULL
+    };
+    ap_dir *d = ap_opendir("/sys/bus/platform/drivers");
+    if (!d) {
+        logf_("drivers /sys/bus/platform/drivers absent (%s)",
+              strerror(errno));
+        return;
+    }
+    int hits = 0, total = 0; struct dirent *e;
+    while ((e = ap_readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        total++;
+        if (!contains_any(e->d_name, nd)) continue;
+        hits++;
+        if (hits > 60) continue;
+        /* Count bound devices: symlink entries in the driver dir. */
+        char dpath[512];
+        snprintf(dpath, sizeof(dpath), "/sys/bus/platform/drivers/%s",
+                 e->d_name);
+        ap_dir *dd = ap_opendir(dpath);
+        int bound = 0;
+        if (dd) {
+            struct dirent *de;
+            while ((de = ap_readdir(dd)) != NULL) {
+                if (de->d_name[0] == '.') continue;
+                char p[1024]; struct stat st;
+                snprintf(p, sizeof(p), "%s/%s", dpath, de->d_name);
+                if (lstat(p, &st) == 0 && S_ISLNK(st.st_mode)) bound++;
+            }
+            ap_closedir(dd);
+        }
+        logf_("driver %s present bound_devices=%d", e->d_name, bound);
+        /* Only an audio-ish sram driver counts; an unrelated
+         * *sram* driver must never be override-forced later. */
+        if (name_has(e->d_name, "sram") &&
+            (name_has(e->d_name, "audio") || name_has(e->d_name, "afe") ||
+             name_has(e->d_name, "adsp")) && g_drv_sram < 1)
+            g_drv_sram = 1;
+    }
+    ap_closedir(d);
+    logf_("drivers matching=%d total=%d", hits, total);
+    static const char *const cand[] = {
+        "mt6853-mt6359", "mt6359-sound", "adsp_core0", "adsp_core_0",
+        "snd_audio_dsp", "audio_sram", "mt6853-audio", "adsp_common",
+        "scp", "mt6359-misc", "mt6359-regulator", NULL
+    };
+    for (int i = 0; cand[i]; i++)
+        logf_("driver-candidate %s present=%d", cand[i],
+              driver_present(cand[i]));
+    g_drv_machine = driver_present("mt6853-mt6359");
+    g_drv_adsp_core0 = driver_present("adsp_core0") ||
+                       driver_present("adsp_core_0");
+    g_drv_snd_dsp = driver_present("snd_audio_dsp");
+    if (g_drv_sram < 0) g_drv_sram = driver_present("audio_sram");
+    logf_("driver-summary machine_mt6853-mt6359=%d adsp_core0=%d "
+          "snd_audio_dsp=%d audio_sram=%d", g_drv_machine,
+          g_drv_adsp_core0, g_drv_snd_dsp, g_drv_sram);
+}
+
+/* (2) debugfs: mount only if asoc is also missing (mounting over a
+ * live debugfs would hide it); then devices_deferred + asoc files.
+ * Media9: asoc/{platforms,dais,codecs} existed (debugfs mounted)
+ * but devices_deferred did not -- contents were never dumped. */
+static void debugfs_dump(const char *label) {
+    static const char *const nd[] = { "debugfs", NULL };
+    grep_file_multi("/proc/mounts", nd, 4);
+    int have_asoc = exists_path("/sys/kernel/debug/asoc");
+    int have_def = exists_path("/sys/kernel/debug/devices_deferred");
+    logf_("debugfs[%s] asoc_present=%d devices_deferred_present=%d",
+          label, have_asoc, have_def);
+    if (!have_asoc && !have_def && on_device() &&
+        !env_off("WPE_AUDIO_PROBE_INIT")) {
+        mkdir("/sys/kernel/debug", 0755);
+        if (mount("debugfs", "/sys/kernel/debug", "debugfs", 0,
+                  NULL) == 0) {
+            logf_("debugfs[%s] mount debugfs on /sys/kernel/debug OK",
+                  label);
+        } else {
+            logf_("debugfs[%s] mount debugfs FAILED errno=%d %s",
+                  label, errno, strerror(errno));
+        }
+        have_asoc = exists_path("/sys/kernel/debug/asoc");
+        have_def = exists_path("/sys/kernel/debug/devices_deferred");
+        logf_("debugfs[%s] after mount asoc_present=%d "
+              "devices_deferred_present=%d", label, have_asoc,
+              have_def);
+    }
+    if (have_def) {
+        int n = grep_file_multi("/sys/kernel/debug/devices_deferred",
+                                kAudioNeedles, 40);
+        if (n > g_deferred_audio) g_deferred_audio = n;
+        logf_("deferred[%s] audio_lines=%d", label, n);
+        dump_file("/sys/kernel/debug/devices_deferred", 40);
+    } else {
+        logf_("deferred[%s] devices_deferred absent (errno=%d %s) -- "
+              "no deferred list exposed; not proof of no deferral",
+              label, errno, strerror(errno));
+    }
+    list_matching_cap("/sys/kernel/debug/asoc", NULL, 30);
+    dump_file("/sys/kernel/debug/asoc/platforms", 40);
+    dump_file("/sys/kernel/debug/asoc/codecs", 40);
+    dump_file("/sys/kernel/debug/asoc/dais", 60);
+    static const char *const devs[] = {
+        "sound", "snd_audio_dsp", "10800000.adsp_core0",
+        "11212000.audio_sram", NULL
+    };
+    for (int i = 0; devs[i]; i++) {
+        char path[512], buf[128] = {0};
+        snprintf(path, sizeof(path),
+                 "/sys/bus/platform/devices/%s/waiting_for_supplier",
+                 devs[i]);
+        if (read_first_line(path, buf, sizeof(buf)) == 0)
+            logf_("supplier %s waiting_for_supplier='%s'", devs[i],
+                  buf);
+    }
+}
+
+/* (3) Device tree: sound / adsp_core0 / snd_audio_dsp nodes via
+ * each device's of_node symlink, prop dump (strings vs BE u32
+ * cells), phandle targets resolved by a bounded /proc/device-tree
+ * scan, __symbols__ audio entries, reserved-memory ADSP region. */
+#define MAX_WANT_PHANDLE 32
+static unsigned g_want_phandle[MAX_WANT_PHANDLE];
+static int g_want_phandle_n;
+static void want_phandle(unsigned v) {
+    if (!v || v == 0xffffffffu) return;
+    for (int i = 0; i < g_want_phandle_n; i++)
+        if (g_want_phandle[i] == v) return;
+    if (g_want_phandle_n < MAX_WANT_PHANDLE)
+        g_want_phandle[g_want_phandle_n++] = v;
+}
+static int dt_prop_read(const char *path, unsigned char *buf, int cap) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    ssize_t n = read(fd, buf, (size_t)cap);
+    close(fd);
+    return n < 0 ? -1 : (int)n;
+}
+static void dt_dump_node(const char *path, int depth) {
+    ap_dir *d = ap_opendir(path);
+    if (!d) {
+        logf_("dt %s absent (%s)", path, strerror(errno));
+        return;
+    }
+    logf_("dt node %s", path);
+    struct dirent *e; int props = 0, sub = 0;
+    while ((e = ap_readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        char p[1024]; struct stat st;
+        snprintf(p, sizeof(p), "%s/%s", path, e->d_name);
+        if (lstat(p, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            sub++;
+            if (depth < 1 &&
+                (name_has(e->d_name, "dai-link") ||
+                 name_has(e->d_name, "link") ||
+                 name_has(e->d_name, "component")))
+                dt_dump_node(p, depth + 1);
+            else
+                logf_("dt %s subnode %s", path, e->d_name);
+            continue;
+        }
+        if (++props > 48) continue;
+        unsigned char raw[512];
+        int n = dt_prop_read(p, raw, (int)sizeof(raw));
+        if (n < 0) {
+            logf_("dt %s/%s unreadable errno=%d %s", path, e->d_name,
+                  errno, strerror(errno));
+            continue;
+        }
+        int printable = n > 0;
+        for (int i = 0; i < n; i++)
+            if (raw[i] && (raw[i] < 0x20 || raw[i] > 0x7e))
+                printable = 0;
+        if (printable) {
+            char s[512];
+            int m = n < (int)sizeof(s) - 1 ? n : (int)sizeof(s) - 1;
+            memcpy(s, raw, (size_t)m); s[m] = 0;
+            for (int i = 0; i < m; i++) if (!s[i]) s[i] = ',';
+            logf_("dt %s/%s str='%s'", path, e->d_name, s);
+        } else {
+            char cells[384] = {0};
+            int ncells = n / 4;
+            for (int i = 0; i < ncells && i < 16; i++) {
+                unsigned v = ((unsigned)raw[i * 4] << 24) |
+                             ((unsigned)raw[i * 4 + 1] << 16) |
+                             ((unsigned)raw[i * 4 + 2] << 8) |
+                             raw[i * 4 + 3];
+                char tmp[32];
+                snprintf(tmp, sizeof(tmp), "%s0x%x", i ? " " : "", v);
+                strncat(cells, tmp, sizeof(cells) - strlen(cells) - 1);
+                /* Reference-looking props feed phandle resolution;
+                 * skip the node's own phandle and cell counts. */
+                if (depth == 0 && strcmp(e->d_name, "phandle") &&
+                    strcmp(e->d_name, "linux,phandle") &&
+                    !name_has(e->d_name, "cells") &&
+                    strcmp(e->d_name, "reg"))
+                    want_phandle(v);
+            }
+            logf_("dt %s/%s cells[%d]=%s%s", path, e->d_name, ncells,
+                  cells, ncells > 16 ? " ..." : "");
+        }
+    }
+    ap_closedir(d);
+    logf_("dt %s props=%d subnodes=%d", path, props, sub);
+}
+/* Bounded iterative phandle -> node scan of /proc/device-tree. */
+static void dt_resolve_phandles(void) {
+    if (!g_want_phandle_n) {
+        logf_("dt phandle resolve: no reference cells collected");
+        return;
+    }
+    static char stack[96][512];
+    static char names[64][128];
+    int sp = 0, visited = 0, resolved = 0;
+    snprintf(stack[sp++], 512, "/proc/device-tree");
+    while (sp > 0 && visited < 4000) {
+        char cur[512];
+        snprintf(cur, sizeof(cur), "%s", stack[--sp]);
+        visited++;
+        char p[1024];
+        snprintf(p, sizeof(p), "%s/phandle", cur);
+        unsigned char raw[4];
+        if (dt_prop_read(p, raw, 4) == 4) {
+            unsigned v = ((unsigned)raw[0] << 24) |
+                         ((unsigned)raw[1] << 16) |
+                         ((unsigned)raw[2] << 8) | raw[3];
+            for (int i = 0; i < g_want_phandle_n; i++) {
+                if (g_want_phandle[i] != v) continue;
+                char compat[256] = {0}, status[64] = {0};
+                snprintf(p, sizeof(p), "%s/compatible", cur);
+                int n = dt_prop_read(p, (unsigned char *)compat,
+                                     (int)sizeof(compat) - 1);
+                if (n > 0) {
+                    compat[n] = 0;
+                    for (int k = 0; k < n; k++)
+                        if (!compat[k]) compat[k] = ',';
+                }
+                snprintf(p, sizeof(p), "%s/status", cur);
+                read_first_line(p, status, sizeof(status));
+                logf_("dt phandle 0x%x -> %s compatible=%s status=%s",
+                      v, cur, compat[0] ? compat : "-",
+                      status[0] ? status : "(absent=okay)");
+                resolved++;
+            }
+        }
+        ap_dir *d = ap_opendir(cur);
+        if (!d) continue;
+        int nn = 0; struct dirent *e;
+        while ((e = ap_readdir(d)) != NULL && nn < 64) {
+            if (e->d_name[0] == '.') continue;
+            char sub[1024]; struct stat st;
+            snprintf(sub, sizeof(sub), "%s/%s", cur, e->d_name);
+            if (lstat(sub, &st) == 0 && S_ISDIR(st.st_mode))
+                snprintf(names[nn++], 128, "%s", e->d_name);
+        }
+        ap_closedir(d);
+        for (int i = 0; i < nn && sp < 96; i++)
+            snprintf(stack[sp++], 512, "%s/%s", cur, names[i]);
+    }
+    logf_("dt phandle resolve visited=%d wanted=%d resolved=%d",
+          visited, g_want_phandle_n, resolved);
+}
+static void dt_inventory(void) {
+    if (!exists_path("/proc/device-tree")) {
+        logf_("dt /proc/device-tree absent (%s)", strerror(errno));
+        return;
+    }
+    /* __symbols__ audio-ish label -> path. */
+    ap_dir *d = ap_opendir("/proc/device-tree/__symbols__");
+    if (d) {
+        struct dirent *e; int hits = 0;
+        while ((e = ap_readdir(d)) != NULL) {
+            if (e->d_name[0] == '.') continue;
+            if (!contains_any(e->d_name, kAudioNeedles)) continue;
+            char p[1024], v[512] = {0};
+            snprintf(p, sizeof(p), "/proc/device-tree/__symbols__/%s",
+                     e->d_name);
+            read_first_line(p, v, sizeof(v));
+            if (++hits <= 30)
+                logf_("dt symbol %s -> %s", e->d_name, v);
+        }
+        ap_closedir(d);
+        logf_("dt symbols audio_matching=%d", hits);
+    } else {
+        logf_("dt __symbols__ absent (%s)", strerror(errno));
+    }
+    /* Exact nodes via of_node symlinks of the devices in question. */
+    static const char *const devs[] = {
+        "sound", "snd_audio_dsp", "10800000.adsp_core0",
+        "11212000.audio_sram", "mt6359_snd",
+        "11210000.mt6853-afe-pcm", "1080b000.adsp_common", NULL
+    };
+    for (int i = 0; devs[i]; i++) {
+        char p[512], link[512] = {0}, dtpath[512] = {0};
+        snprintf(p, sizeof(p), "/sys/bus/platform/devices/%s/of_node",
+                 devs[i]);
+        ssize_t ln = readlink(p, link, sizeof(link) - 1);
+        if (ln > 0) {
+            link[ln] = 0;
+            logf_("dt dev %s of_node -> %s", devs[i], link);
+            const char *base = strstr(link, "devicetree/base");
+            if (base)
+                snprintf(dtpath, sizeof(dtpath), "/proc/device-tree%s",
+                         base + strlen("devicetree/base"));
+        } else {
+            logf_("dt dev %s of_node absent errno=%d %s, searching "
+                  "DT by name", devs[i], errno, strerror(errno));
+        }
+        if (!dtpath[0]) {
+            /* Fallback: node named <base> or <base>@<addr> at DT
+             * top level or under soc*. Dev "10800000.adsp_core0"
+             * -> base "adsp_core0". */
+            const char *base = strrchr(devs[i], '.');
+            base = base ? base + 1 : devs[i];
+            static const char *const roots[] = {
+                "/proc/device-tree", "/proc/device-tree/soc", NULL
+            };
+            for (int r = 0; roots[r] && !dtpath[0]; r++) {
+                ap_dir *rd2 = ap_opendir(roots[r]);
+                if (!rd2) continue;
+                struct dirent *e;
+                while ((e = ap_readdir(rd2)) != NULL) {
+                    size_t bl = strlen(base);
+                    if (!strncmp(e->d_name, base, bl) &&
+                        (e->d_name[bl] == 0 || e->d_name[bl] == '@')) {
+                        snprintf(dtpath, sizeof(dtpath), "%s/%s",
+                                 roots[r], e->d_name);
+                        break;
+                    }
+                    /* soc@... container at top level: one level. */
+                    if (r == 0 && !strncmp(e->d_name, "soc", 3)) {
+                        char sub[512];
+                        snprintf(sub, sizeof(sub),
+                                 "/proc/device-tree/%s/%s", e->d_name,
+                                 base);
+                        if (exists_path(sub)) {
+                            snprintf(dtpath, sizeof(dtpath), "%s",
+                                     sub);
+                            break;
+                        }
+                        ap_dir *sd = ap_opendir((snprintf(
+                            sub, sizeof(sub), "/proc/device-tree/%s",
+                            e->d_name), sub));
+                        if (!sd) continue;
+                        struct dirent *se;
+                        while ((se = ap_readdir(sd)) != NULL) {
+                            if (!strncmp(se->d_name, base, bl) &&
+                                (se->d_name[bl] == 0 ||
+                                 se->d_name[bl] == '@')) {
+                                snprintf(dtpath, sizeof(dtpath),
+                                         "%s/%s", sub, se->d_name);
+                                break;
+                            }
+                        }
+                        ap_closedir(sd);
+                        if (dtpath[0]) break;
+                    }
+                }
+                ap_closedir(rd2);
+            }
+            if (dtpath[0])
+                logf_("dt dev %s node found by name: %s", devs[i],
+                      dtpath);
+            else
+                logf_("dt dev %s node NOT found by name (base=%s)",
+                      devs[i], base);
+        }
+        if (dtpath[0]) dt_dump_node(dtpath, 0);
+    }
+    dt_resolve_phandles();
+    /* (5) reserved-memory: ADSP mblock source. */
+    g_rsv_adsp = 0;
+    ap_dir *rd = ap_opendir("/proc/device-tree/reserved-memory");
+    if (!rd) {
+        logf_("dt reserved-memory absent (%s)", strerror(errno));
+        g_rsv_adsp = -1;
+        return;
+    }
+    struct dirent *e; int total = 0;
+    while ((e = ap_readdir(rd)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        total++;
+        if (!contains_any(e->d_name, kFwNeedles) &&
+            !name_has(e->d_name, "reserve"))
+            continue;
+        char p[1024];
+        snprintf(p, sizeof(p), "/proc/device-tree/reserved-memory/%s",
+                 e->d_name);
+        struct stat st;
+        if (lstat(p, &st) == 0 && S_ISDIR(st.st_mode)) {
+            g_rsv_adsp++;
+            dt_dump_node(p, 1); /* depth1: no phandle collection */
+        } else {
+            logf_("dt reserved-memory entry %s (not a node)",
+                  e->d_name);
+        }
+    }
+    ap_closedir(rd);
+    logf_("dt reserved-memory total_nodes=%d adsp_scp_matching=%d",
+          total, g_rsv_adsp);
+}
+
+/* (5) misc sub-entries + full firmware listing (media9 needle
+ * filter found nothing in /vendor/firmware total=43; the ADSP
+ * image may be named outside the needle set or in a subdir). */
+static void misc_fw_inventory(void) {
+    list_matching_cap("/sys/class/misc/adsp", NULL, 30);
+    list_matching_cap("/sys/class/misc/scp", NULL, 30);
+    list_matching_cap("/sys/class/misc/audio_ipi", NULL, 30);
+    list_matching_cap("/vendor/firmware", NULL, 60);
+    ap_dir *d = ap_opendir("/vendor/firmware");
+    if (!d) return;
+    struct dirent *e; int subdirs = 0;
+    while ((e = ap_readdir(d)) != NULL && subdirs < 8) {
+        if (e->d_name[0] == '.') continue;
+        char p[1024]; struct stat st;
+        snprintf(p, sizeof(p), "/vendor/firmware/%s", e->d_name);
+        if (lstat(p, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+        subdirs++;
+        list_matching_cap(p, NULL, 30);
+    }
+    ap_closedir(d);
+    logf_("firmware /vendor/firmware subdirs_listed=%d", subdirs);
+}
+
+/* ---- media11: LK-injection / smartpa / alternate-output checks --
+ * MT6853 source (4.14.141, sound/soc/mediatek/mt6853 +
+ * drivers/misc/mediatek/adsp/mt6853): adsp_common probe reads DT
+ * "load" (is_adsp_load), adsp_core0 probe reads DT "sysram"/
+ * "sysram_size" and returns -ENODEV when zero. Neither prop is in
+ * the base DTB; LK injects them in normal boot after loading the
+ * ADSP image, and does not in recovery. Without them:
+ * adsp_core0 never probes -> adsp_platform_init() returns early
+ * -> adsp_init_reserve_memory() never runs -> reserve mblocks
+ * stay NULL -> snd_audio_dsp probe registers DAIs then fails
+ * -ENODEV -> machine card registration fails. These checks prove
+ * or refute that chain on the live DT. */
+static int dt_prop_u32(const char *path, unsigned *out) {
+    unsigned char raw[4];
+    int n = dt_prop_read(path, raw, 4);
+    if (n != 4) return -1;
+    *out = ((unsigned)raw[0] << 24) | ((unsigned)raw[1] << 16) |
+           ((unsigned)raw[2] << 8) | raw[3];
+    return 0;
+}
+/* Resolve a platform device's of_node to a /proc/device-tree path
+ * (same link shape dt_inventory parses). Returns 1 on success. */
+static int dev_dt_path(const char *dev, char *out, size_t sz) {
+    char p[512], link[512] = {0};
+    snprintf(p, sizeof(p), "/sys/bus/platform/devices/%s/of_node", dev);
+    ssize_t ln = readlink(p, link, sizeof(link) - 1);
+    if (ln <= 0) return 0;
+    link[ln] = 0;
+    const char *base = strstr(link, "devicetree/base");
+    if (!base) return 0;
+    snprintf(out, sz, "/proc/device-tree%s",
+             base + strlen("devicetree/base"));
+    return 1;
+}
+static void lk_injection_check(void) {
+    char node[512], prop[1024];
+    unsigned v = 0;
+    if (dev_dt_path("1080b000.adsp_common", node, sizeof(node))) {
+        snprintf(prop, sizeof(prop), "%s/load", node);
+        if (dt_prop_u32(prop, &v) == 0) {
+            g_lk_load = (int)v;
+            logf_("lk adsp_common load=%u (LK injected ADSP image)",
+                  v);
+        } else {
+            g_lk_load = 0;
+            logf_("lk adsp_common load prop ABSENT at %s -- LK did "
+                  "not load ADSP (recovery boot); is_adsp_load()=0",
+                  prop);
+        }
+    } else {
+        logf_("lk adsp_common of_node unresolved; load unknown");
+    }
+    if (dev_dt_path("10800000.adsp_core0", node, sizeof(node))) {
+        unsigned sysram = 0, sysram_size = 0;
+        char prop2[1024];
+        snprintf(prop, sizeof(prop), "%s/sysram", node);
+        snprintf(prop2, sizeof(prop2), "%s/sysram_size", node);
+        int have_a = dt_prop_u32(prop, &sysram) == 0;
+        int have_b = dt_prop_u32(prop2, &sysram_size) == 0;
+        g_lk_sysram = (have_a && have_b && sysram && sysram_size)
+                          ? 1 : 0;
+        logf_("lk adsp_core0 sysram present=%d value=0x%x "
+              "sysram_size present=%d value=0x%x -> core probe %s",
+              have_a, sysram, have_b, sysram_size,
+              g_lk_sysram ? "can pass" : "returns -ENODEV");
+        /* Base DT carries "system" <0 0x56000000 0 0x900000>: the
+         * DRAM window LK loads the ADSP image into and then
+         * mirrors into sysram/sysram_size. Dump it for the record. */
+        unsigned char raw[16];
+        snprintf(prop, sizeof(prop), "%s/system", node);
+        int n = dt_prop_read(prop, raw, (int)sizeof(raw));
+        if (n == 16) {
+            unsigned c[4];
+            for (int i = 0; i < 4; i++)
+                c[i] = ((unsigned)raw[i * 4] << 24) |
+                       ((unsigned)raw[i * 4 + 1] << 16) |
+                       ((unsigned)raw[i * 4 + 2] << 8) | raw[i * 4 + 3];
+            logf_("lk adsp_core0 system cells=0x%x 0x%x 0x%x 0x%x",
+                  c[0], c[1], c[2], c[3]);
+        } else {
+            logf_("lk adsp_core0 system prop absent/short n=%d", n);
+        }
+    } else {
+        logf_("lk adsp_core0 of_node unresolved; sysram unknown");
+    }
+    /* Speaker-codec link target: base DT sound-dai points at the
+     * disabled mediatek,speaker_amp; dtbo adds nxp,tfa9894 on
+     * i2c8. Which one the live DT names decides the codec link. */
+    if (dev_dt_path("sound", node, sizeof(node))) {
+        snprintf(prop, sizeof(prop),
+                 "%s/mediatek,speaker-codec/sound-dai", node);
+        unsigned ph = 0;
+        if (dt_prop_u32(prop, &ph) == 0) {
+            logf_("lk sound speaker-codec sound-dai phandle=0x%x "
+                  "(see dt phandle resolution above)", ph);
+            want_phandle(ph);
+        } else {
+            logf_("lk sound speaker-codec/sound-dai absent at %s",
+                  prop);
+        }
+    }
+}
+/* All i2c devices with name/modalias/driver: media9 needle scan
+ * matched 0/36 because "tfa9894" was not a needle and device
+ * names are bus addresses. SmartPA bound or not is a card-link
+ * input, so list everything (bounded). */
+static void i2c_inventory_all(void) {
+    ap_dir *d = ap_opendir("/sys/bus/i2c/devices");
+    if (!d) {
+        logf_("i2c /sys/bus/i2c/devices absent (%s)", strerror(errno));
+        return;
+    }
+    int total = 0; struct dirent *e;
+    while ((e = ap_readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        total++;
+        if (total > 48) continue;
+        char path[1024], name[128] = {0}, modalias[256] = {0};
+        char link[512] = {0};
+        snprintf(path, sizeof(path), "/sys/bus/i2c/devices/%s/name",
+                 e->d_name);
+        read_first_line(path, name, sizeof(name));
+        snprintf(path, sizeof(path),
+                 "/sys/bus/i2c/devices/%s/modalias", e->d_name);
+        read_first_line(path, modalias, sizeof(modalias));
+        snprintf(path, sizeof(path), "/sys/bus/i2c/devices/%s/driver",
+                 e->d_name);
+        ssize_t ln = readlink(path, link, sizeof(link) - 1);
+        const char *drv = "NONE";
+        if (ln > 0) {
+            link[ln] = 0;
+            const char *b = strrchr(link, '/');
+            drv = b ? b + 1 : link;
+        }
+        logf_("i2c %s name=%s modalias=%s driver=%s", e->d_name,
+              name[0] ? name : "-", modalias[0] ? modalias : "-", drv);
+        if (name_has(name, "tfa98") || name_has(modalias, "tfa98") ||
+            name_has(name, "speaker"))
+            g_tfa_bound = (ln > 0) ? 1 : 0;
+    }
+    ap_closedir(d);
+    logf_("i2c total=%d tfa_bound=%d", total, g_tfa_bound);
+}
+/* Alternate outputs + kernel-symbol evidence: USB audio driver
+ * presence (CONFIG_SND_USB_AUDIO=y in the stock config), BT
+ * audio nodes, /proc/config.gz + /proc/kallsyms readability and
+ * the exact probe symbols, adsp/scp firmware partitions. */
+static void alternate_outputs_check(void) {
+    g_usb_audio_drv =
+        exists_path("/sys/bus/usb/drivers/snd-usb-audio") ? 1 : 0;
+    logf_("alt usb snd-usb-audio driver present=%d", g_usb_audio_drv);
+    list_matching_cap("/sys/bus/usb/devices", NULL, 20);
+    struct stat st;
+    if (stat("/proc/config.gz", &st) == 0)
+        logf_("alt /proc/config.gz present size=%lld",
+              (long long)st.st_size);
+    else
+        logf_("alt /proc/config.gz absent (%s)", strerror(errno));
+    static const char *const syms[] = {
+        "adsp_core_drv_probe", "mt6853_mt6359_dev_probe",
+        "dai_dsp_register", "is_adsp_load",
+        "adsp_init_reserve_memory", "adsp_get_reserve_mblock", NULL
+    };
+    ap_file *f = ap_fopen_r("/proc/kallsyms");
+    if (!f) {
+        logf_("alt /proc/kallsyms absent (%s)", strerror(errno));
+    } else {
+        char line[512]; long total = 0; int hits = 0;
+        while (ap_fgets(line, sizeof(line), f)) {
+            total++;
+            if (!contains_any(line, syms)) continue;
+            hits++;
+            if (hits <= 12) {
+                line[strcspn(line, "\n")] = 0;
+                logf_("alt kallsyms| %.160s", line);
+            }
+        }
+        ap_fclose(f);
+        logf_("alt kallsyms total=%ld probe_symbol_hits=%d", total,
+              hits);
+    }
+    static const char *const part_nd[] = {
+        "adsp", "scp", "tinysys", "audio", "tee", "dsp", NULL
+    };
+    list_matching_cap("/dev/block/by-name", part_nd, 30);
+}
+
+static void inventory_kernel(void) {
+    /* Module dirs: total .ko, audio-matching .ko, load/dep evidence. */
+    for (int i = 0; kModuleDirs[i]; i++) {
+        const char *dir = kModuleDirs[i];
+        ap_dir *d = ap_opendir(dir);
+        if (!d) {
+            logf_("modules %s absent (%s)", dir, strerror(errno));
+            continue;
+        }
+        int ko = 0, hits = 0; struct dirent *e;
+        while ((e = ap_readdir(d)) != NULL) {
+            if (!strstr(e->d_name, ".ko")) continue;
+            ko++;
+            if (!contains_any(e->d_name, kKoNeedles)) continue;
+            hits++;
+            if (hits <= 40) {
+                char path[1024]; struct stat st;
+                snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
+                logf_("modules %s size=%lld", path,
+                      stat(path, &st) == 0 ? (long long)st.st_size : -1LL);
+            }
+        }
+        ap_closedir(d);
+        logf_("modules %s ko_total=%d ko_audio=%d", dir, ko, hits);
+        char path[1024];
+        snprintf(path, sizeof(path), "%s/modules.load", dir);
+        if (exists_path(path)) {
+            int n = grep_file_multi(path, kKoNeedles, 40);
+            logf_("modules %s audio_lines=%d", path, n);
+            dump_file(path, 40); /* full load list: usually short */
+        }
+        snprintf(path, sizeof(path), "%s/modules.dep", dir);
+        if (exists_path(path)) {
+            int n = grep_file_multi(path, kKoNeedles, 40);
+            logf_("modules %s audio_lines=%d", path, n);
+        }
+        snprintf(path, sizeof(path), "%s/modules.alias", dir);
+        if (exists_path(path))
+            grep_file_multi(path, kAudioNeedles, 20);
+    }
+    /* Loaded modules. */
+    {
+        ap_file *f = ap_fopen_r("/proc/modules");
+        if (!f) logf_("cat /proc/modules absent (%s)", strerror(errno));
+        else {
+            char line[512]; int total = 0, hits = 0;
+            while (ap_fgets(line, sizeof(line), f)) {
+                total++;
+                if (!contains_any(line, kKoNeedles)) continue;
+                hits++;
+                if (hits <= 40) {
+                    line[strcspn(line, "\n")] = 0;
+                    logf_("/proc/modules| %.200s", line);
+                }
+            }
+            ap_fclose(f);
+            logf_("/proc/modules total=%d audio=%d", total, hits);
+        }
+    }
+    scan_bus_devices("/sys/bus/platform/devices", 1);
+    scan_bus_devices("/sys/bus/i2c/devices", 0);
+    scan_bus_devices("/sys/bus/spi/devices", 0);
+    list_matching_cap("/sys/class/misc", kAudioNeedles, 30);
+    list_matching_cap("/dev", kAudioNeedles, 30);
+    static const char *const nodes[] = {
+        "/dev/audio_ipi", "/dev/audio_scp", "/dev/scp", "/dev/adsp",
+        "/dev/adsp_0", "/dev/adsp_1", "/dev/fm", NULL
+    };
+    for (int i = 0; nodes[i]; i++) {
+        struct stat st;
+        if (stat(nodes[i], &st) == 0)
+            logf_("node %s mode=%o rdev=%u:%u", nodes[i],
+                  st.st_mode & 07777, major(st.st_rdev), minor(st.st_rdev));
+        else
+            logf_("node %s absent (%s)", nodes[i], strerror(errno));
+    }
+    /* media10: drivers present in-kernel, deferred/ASoC debugfs
+     * contents, DT sound/adsp nodes + reserved-memory, misc/fw. */
+    list_platform_drivers();
+    debugfs_dump("inventory");
+    dt_inventory();
+    misc_fw_inventory();
+    /* media11: LK ADSP-load injection props, smartpa i2c state,
+     * alternate outputs / kernel symbols / fw partitions. */
+    lk_injection_check();
+    dt_resolve_phandles();
+    i2c_inventory_all();
+    alternate_outputs_check();
+    /* Firmware dirs + kernel firmware search path. */
+    for (int i = 0; kFwDirs[i]; i++)
+        list_matching_cap(kFwDirs[i], kFwNeedles, 40);
+    {
+        char buf[512] = {0};
+        if (read_first_line("/sys/module/firmware_class/parameters/path",
+                            buf, sizeof(buf)) == 0)
+            logf_("firmware_class path='%s'", buf);
+        else
+            logf_("firmware_class path unreadable (%s)", strerror(errno));
+    }
+    dump_file("/proc/cmdline", 2);
+}
+
+/* dmesg via syslog(READ_ALL); /dev/kmsg fallback. Logs matching
+ * lines after skipping the first skip_matches (for the post-init
+ * rescan). Returns total matching lines seen, -1 if unreadable. */
+static int dmesg_scan(const char *label, int skip_matches, int cap) {
+    static char dmesg_buf[1 << 20];
+    size_t capbuf = sizeof(dmesg_buf);
+    char *buf = dmesg_buf;
+    long n = -1;
+#ifdef SYS_syslog
+    n = syscall(SYS_syslog, 3 /* SYSLOG_ACTION_READ_ALL */, buf,
+                (int)capbuf - 1);
+#endif
+    if (n < 0) {
+        logf_("dmesg[%s] syslog READ_ALL failed errno=%d %s, trying "
+              "/dev/kmsg", label, errno, strerror(errno));
+        int fd = open("/dev/kmsg", O_RDONLY | O_NONBLOCK);
+        if (fd < 0) {
+            logf_("dmesg[%s] /dev/kmsg open failed errno=%d %s", label,
+                  errno, strerror(errno));
+            return -1;
+        }
+        size_t used = 0;
+        for (;;) {
+            char rec[2048];
+            ssize_t r = read(fd, rec, sizeof(rec) - 1);
+            if (r <= 0) break;
+            rec[r] = 0;
+            char *semi = strchr(rec, ';');
+            const char *msg = semi ? semi + 1 : rec;
+            size_t ml = strlen(msg);
+            if (used + ml + 1 >= capbuf) break;
+            memcpy(buf + used, msg, ml);
+            used += ml;
+            if (used && buf[used - 1] != '\n') buf[used++] = '\n';
+        }
+        close(fd);
+        n = (long)used;
+        if (n == 0) {
+            logf_("dmesg[%s] /dev/kmsg yielded 0 bytes", label);
+            return -1;
+        }
+    }
+    buf[n] = 0;
+    int total = 0, logged = 0, mblock = 0;
+    int machine_fail = 0, adsp_disable = 0;
+    char *save = NULL;
+    for (char *line = strtok_r(buf, "\n", &save); line;
+         line = strtok_r(NULL, "\n", &save)) {
+        if (!contains_any(line, kAudioNeedles) &&
+            !name_has(line, "deferred") && !name_has(line, "firmware"))
+            continue;
+        /* "firmware" alone is too broad: keep it only with an
+         * audio-adjacent token on the same line. */
+        if (!contains_any(line, kAudioNeedles) &&
+            !name_has(line, "deferred"))
+            continue;
+        /* media10: mt6359 needle flooded media9's 80-line cap with
+         * auxadc/gauge/rtc spam, hiding the early sound/adsp probe
+         * lines. Those subsystems are not the audio path. */
+        if (name_has(line, "auxadc") || name_has(line, "mt6359_gauge") ||
+            name_has(line, "spare_register") ||
+            name_has(line, "callbacks suppressed"))
+            continue;
+        if (name_has(line, "adsp_get_reserve_mblock"))
+            mblock++;
+        if (name_has(line, "snd_soc_register_card fail"))
+            machine_fail++;
+        if (name_has(line, "adsp disable"))
+            adsp_disable++;
+        total++;
+        if (total <= skip_matches || logged >= cap) continue;
+        logf_("dmesg[%s]| %.300s", label, line);
+        logged++;
+    }
+    g_mblock_null = mblock;
+    g_machine_fail = machine_fail;
+    g_adsp_disable = adsp_disable;
+    logf_("dmesg[%s] bytes=%ld matching=%d logged=%d skipped=%d "
+          "mblock_null_lines=%d machine_fail_lines=%d "
+          "adsp_disable_lines=%d", label, n, total, logged,
+          skip_matches, mblock, machine_fail, adsp_disable);
+    return total;
+}
+
+static void props_dump(void) {
+    typedef int (*prop_get_fn)(const char *, char *);
+    prop_get_fn get = (prop_get_fn)dlsym(RTLD_DEFAULT,
+                                         "__system_property_get");
+    static const char *const props[] = {
+        "ro.hardware", "ro.board.platform", "ro.build.version.sdk",
+        "ro.vendor.build.version.sdk", "ro.hardware.audio",
+        "ro.boot.hardware", "ro.boot.mode", "init.svc.vendor.audio-hal-2-0",
+        "init.svc.audioserver", "init.svc.hwservicemanager",
+        "vendor.audio.hal.output.suspend.supported",
+        "persist.vendor.audio.fluence.voicecall",
+        "ro.vendor.audio.sdk.fluencetype", "sys.boot_completed", NULL
+    };
+    if (!get || !exists_path("/dev/__properties__")) {
+        logf_("props __system_property_get unavailable (sym=%p "
+              "/dev/__properties__ errno=%d %s)", (void *)get, errno,
+              strerror(errno));
+    } else {
+        for (int i = 0; props[i]; i++) {
+            char v[128] = {0};
+            int len = get(props[i], v);
+            logf_("prop %s='%s' len=%d", props[i], v, len);
+        }
+    }
+    static const char *const buildprops[] = {
+        "/vendor/build.prop", "/odm/build.prop",
+        "/mnt/system/system/build.prop", "/system/build.prop", NULL
+    };
+    static const char *const nd[] = { "audio", "scp", "adsp", NULL };
+    for (int i = 0; buildprops[i]; i++)
+        grep_file_multi(buildprops[i], nd, 10);
+}
+
+/* Vendor/system init rc audio lines: what stock init would have
+ * insmoded / chmoded / started that recovery init never did. */
+static void rc_scan(void) {
+    static const char *const dirs[] = {
+        "/vendor/etc/init", "/vendor/etc/init/hw", "/odm/etc/init",
+        "/system/etc/init", "/mnt/system/system/etc/init", NULL
+    };
+    static const char *const nd[] = {
+        "audio", "scp", "adsp", "rt5509", "insmod", "codec", NULL
+    };
+    int budget = 90;
+    for (int di = 0; dirs[di] && budget > 0; di++) {
+        ap_dir *d = ap_opendir(dirs[di]);
+        if (!d) {
+            logf_("rc %s absent (%s)", dirs[di], strerror(errno));
+            continue;
+        }
+        struct dirent *e; int files = 0, hits = 0;
+        while ((e = ap_readdir(d)) != NULL && budget > 0) {
+            if (!strstr(e->d_name, ".rc")) continue;
+            files++;
+            char path[1024]; struct stat st;
+            snprintf(path, sizeof(path), "%s/%s", dirs[di], e->d_name);
+            if (stat(path, &st) != 0 || st.st_size > 512 * 1024) continue;
+            int per = budget < 12 ? budget : 12;
+            int n = grep_file_multi(path, nd, per);
+            hits += n; budget -= n;
+        }
+        ap_closedir(d);
+        logf_("rc %s files=%d audio_lines=%d", dirs[di], files, hits);
+    }
+}
+
+/* ---- bounded init attempts -------------------------------------- */
+
+static int mkdir_p_one(const char *dir) {
+    if (mkdir(dir, 0755) == 0) {
+        logf_("init mkdir %s OK", dir);
+        return 0;
+    }
+    if (errno == EEXIST) return 0;
+    logf_("init mkdir %s FAILED errno=%d %s", dir, errno,
+          strerror(errno));
+    return -1;
+}
+static int copy_file_bounded(const char *src, const char *dst) {
+    int in = open(src, O_RDONLY);
+    if (in < 0) return -1;
+    struct stat st;
+    if (fstat(in, &st) != 0 || st.st_size > 64 * 1024 * 1024) {
+        close(in); errno = EFBIG; return -1;
+    }
+    int out = open(dst, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (out < 0) { int e = errno; close(in); errno = e; return -1; }
+    char buf[65536]; ssize_t r; int rc = 0;
+    while ((r = read(in, buf, sizeof(buf))) > 0) {
+        ssize_t off = 0;
+        while (off < r) {
+            ssize_t w = write(out, buf + off, (size_t)(r - off));
+            if (w < 0) { rc = -1; break; }
+            off += w;
+        }
+        if (rc) break;
+    }
+    if (r < 0) rc = -1;
+    int e = errno;
+    close(in); close(out);
+    if (rc) { unlink(dst); errno = e; }
+    return rc;
+}
+/* Stage matching firmware from srcdir into each destdir where the
+ * name is missing. Symlink first, copy fallback. Returns staged. */
+static int stage_fw_dir(const char *srcdir, const char *const *destdirs) {
+    ap_dir *d = ap_opendir(srcdir);
+    if (!d) return 0;
+    int staged = 0, tried = 0; struct dirent *e;
+    while ((e = ap_readdir(d)) != NULL && tried < 40) {
+        if (e->d_name[0] == '.') continue;
+        if (!contains_any(e->d_name, kFwNeedles)) continue;
+        char src[1024]; struct stat st;
+        snprintf(src, sizeof(src), "%s/%s", srcdir, e->d_name);
+        if (stat(src, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        tried++;
+        for (int i = 0; destdirs[i]; i++) {
+            if (!strcmp(destdirs[i], srcdir)) continue;
+            char dst[1024];
+            snprintf(dst, sizeof(dst), "%s/%s", destdirs[i], e->d_name);
+            if (exists_path(dst)) {
+                logf_("init fw %s already present", dst);
+                continue;
+            }
+            if (mkdir_p_one(destdirs[i]) != 0) continue;
+            if (symlink(src, dst) == 0) {
+                logf_("init fw symlink %s -> %s OK", dst, src);
+                staged++;
+            } else {
+                int e1 = errno;
+                if (copy_file_bounded(src, dst) == 0) {
+                    logf_("init fw copy %s -> %s OK (symlink errno=%d %s)",
+                          src, dst, e1, strerror(e1));
+                    staged++;
+                } else {
+                    logf_("init fw stage %s FAILED symlink errno=%d %s "
+                          "copy errno=%d %s", dst, e1, strerror(e1),
+                          errno, strerror(errno));
+                }
+            }
+        }
+    }
+    ap_closedir(d);
+    return staged;
+}
+static void stage_firmware(void) {
+    static const char *const std_dests[] = {
+        "/lib/firmware", "/etc/firmware", NULL
+    };
+    static const char *const vendor_dest[] = { "/vendor/firmware", NULL };
+    int n = 0;
+    n += stage_fw_dir("/vendor/firmware", std_dests);
+    n += stage_fw_dir("/odm/firmware", std_dests);
+    /* Reverse: standard-path files the vendor dir lacks (vendor is
+     * usually ro; first failure is logged, then we stop trying). */
+    ap_dir *d = ap_opendir("/lib/firmware");
+    if (d && exists_path("/vendor/firmware")) {
+        struct dirent *e; int tried = 0;
+        while ((e = ap_readdir(d)) != NULL && tried < 10) {
+            if (!contains_any(e->d_name, kFwNeedles)) continue;
+            char dst[1024];
+            snprintf(dst, sizeof(dst), "/vendor/firmware/%s", e->d_name);
+            if (exists_path(dst)) continue;
+            tried++;
+            char src[1024];
+            snprintf(src, sizeof(src), "/lib/firmware/%s", e->d_name);
+            if (symlink(src, dst) == 0) {
+                logf_("init fw symlink %s -> %s OK", dst, src);
+                n++;
+            } else {
+                logf_("init fw reverse stage %s FAILED errno=%d %s "
+                      "(stopping reverse)", dst, errno, strerror(errno));
+                break;
+            }
+        }
+        ap_closedir(d);
+    }
+    (void)vendor_dest;
+    g_fw_staged = n;
+    logf_("init fw staged=%d", n);
+    /* Point the kernel firmware loader at /vendor/firmware too.
+     * Standard Android path; only when it exists and is not already
+     * the configured search path. */
+    char cur[512] = {0};
+    if (exists_path("/vendor/firmware") &&
+        read_first_line("/sys/module/firmware_class/parameters/path",
+                        cur, sizeof(cur)) == 0 &&
+        !strstr(cur, "vendor")) {
+        int fd = open("/sys/module/firmware_class/parameters/path",
+                      O_WRONLY);
+        if (fd < 0) {
+            logf_("init firmware_class path open FAILED errno=%d %s",
+                  errno, strerror(errno));
+        } else {
+            const char *want = "/vendor/firmware";
+            ssize_t w = write(fd, want, strlen(want));
+            int e = errno; close(fd);
+            logf_("init firmware_class path '%s' -> '%s' write=%zd "
+                  "errno=%d %s", cur, want, w, w < 0 ? e : 0,
+                  w < 0 ? strerror(e) : "ok");
+        }
+    } else {
+        logf_("init firmware_class path left as '%s'", cur);
+    }
+}
+
+/* ---- insmod audio .ko candidates in dependency order ------------ */
+#define MAX_KO 32
+static char g_ko_order[MAX_KO][512];
+static int g_ko_n;
+static char g_ko_seen[MAX_KO][512];
+static int g_ko_seen_n;
+
+static int ko_seen(const char *path) {
+    for (int i = 0; i < g_ko_seen_n; i++)
+        if (!strcmp(g_ko_seen[i], path)) return 1;
+    return 0;
+}
+static void resolve_ko_path(const char *dir, const char *tok,
+                            char *out, size_t sz) {
+    if (tok[0] == '/') snprintf(out, sz, "%s", tok);
+    else if (strchr(tok, '/')) snprintf(out, sz, "%s/%s", dir, tok);
+    else snprintf(out, sz, "%s/%s", dir, tok);
+}
+/* DFS: dependencies (from modules.dep) before the module itself. */
+static void ko_visit(const char *dir, const char *path, int depth) {
+    if (depth > 6 || g_ko_n >= MAX_KO || ko_seen(path)) return;
+    if (g_ko_seen_n < MAX_KO)
+        snprintf(g_ko_seen[g_ko_seen_n++], 512, "%s", path);
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    char depfile[1024];
+    snprintf(depfile, sizeof(depfile), "%s/modules.dep", dir);
+    ap_file *f = ap_fopen_r(depfile);
+    if (f) {
+        char line[2048];
+        while (ap_fgets(line, sizeof(line), f)) {
+            char *colon = strchr(line, ':');
+            if (!colon) continue;
+            *colon = 0;
+            const char *lhs = strrchr(line, '/');
+            lhs = lhs ? lhs + 1 : line;
+            if (strcmp(lhs, base) != 0) continue;
+            char *save = NULL;
+            for (char *tok = strtok_r(colon + 1, " \t\n", &save); tok;
+                 tok = strtok_r(NULL, " \t\n", &save)) {
+                char dep[512];
+                resolve_ko_path(dir, tok, dep, sizeof(dep));
+                ko_visit(dir, dep, depth + 1);
+            }
+            break;
+        }
+        ap_fclose(f);
+    }
+    if (g_ko_n < MAX_KO)
+        snprintf(g_ko_order[g_ko_n++], 512, "%s", path);
+}
+static void collect_ko_candidates(void) {
+    g_ko_n = 0; g_ko_seen_n = 0;
+    for (int di = 0; kModuleDirs[di]; di++) {
+        const char *dir = kModuleDirs[di];
+        /* modules.load order first (stock load order), then any
+         * remaining audio .ko in the directory. */
+        char loadfile[1024];
+        snprintf(loadfile, sizeof(loadfile), "%s/modules.load", dir);
+        ap_file *f = ap_fopen_r(loadfile);
+        if (f) {
+            char line[512];
+            while (ap_fgets(line, sizeof(line), f)) {
+                line[strcspn(line, " \t\n")] = 0;
+                if (!line[0] || !contains_any(line, kKoNeedles)) continue;
+                char path[512];
+                resolve_ko_path(dir, line, path, sizeof(path));
+                if (exists_path(path)) ko_visit(dir, path, 0);
+                else logf_("insmod candidate %s in modules.load but "
+                           "missing on disk", path);
+            }
+            ap_fclose(f);
+        }
+        ap_dir *d = ap_opendir(dir);
+        if (!d) continue;
+        struct dirent *e;
+        while ((e = ap_readdir(d)) != NULL) {
+            if (!strstr(e->d_name, ".ko")) continue;
+            if (!contains_any(e->d_name, kKoNeedles)) continue;
+            char path[512];
+            snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
+            ko_visit(dir, path, 0);
+        }
+        ap_closedir(d);
+    }
+    g_ko_candidates = g_ko_n;
+    logf_("insmod candidates=%d (dependency order)", g_ko_n);
+    for (int i = 0; i < g_ko_n; i++)
+        logf_("insmod candidate[%d] %s", i, g_ko_order[i]);
+}
+static int module_loaded(const char *path) {
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    char name[256];
+    snprintf(name, sizeof(name), "%s", base);
+    char *dot = strstr(name, ".ko");
+    if (dot) *dot = 0;
+    for (char *p = name; *p; p++) if (*p == '-') *p = '_';
+    ap_file *f = ap_fopen_r("/proc/modules");
+    if (!f) return 0;
+    char line[512]; int found = 0; size_t nl = strlen(name);
+    while (ap_fgets(line, sizeof(line), f)) {
+        if (!strncmp(line, name, nl) && line[nl] == ' ') { found = 1; break; }
+    }
+    ap_fclose(f);
+    return found;
+}
+static const char *g_insmod_path;
+static void insmod_child(void) {
+    int fd = open(g_insmod_path, O_RDONLY);
+    if (fd < 0) {
+        logf_("insmod %s open FAILED errno=%d %s", g_insmod_path,
+              errno, strerror(errno));
+        _exit(errno ? errno : 1);
+    }
+    long rc = -1;
+#ifdef SYS_finit_module
+    rc = syscall(SYS_finit_module, fd, "", 0);
+#endif
+    int e = errno;
+    close(fd);
+    if (rc == 0) {
+        logf_("insmod %s finit_module OK", g_insmod_path);
+        _exit(0);
+    }
+    logf_("insmod %s finit_module FAILED errno=%d %s", g_insmod_path,
+          e, strerror(e));
+    _exit(e ? e : 1);
+}
+static void insmod_all(void) {
+    if (env_off("WPE_AUDIO_PROBE_INSMOD")) {
+        logf_("insmod skipped (env)");
+        return;
+    }
+    collect_ko_candidates();
+    if (g_ko_n == 0) {
+        logf_("insmod: no audio .ko candidates anywhere -- audio is "
+              "built-in (=y) or absent from this kernel/vendor");
+        return;
+    }
+    long long deadline = now_ms() + 6000;
+    for (int i = 0; i < g_ko_n; i++) {
+        const char *path = g_ko_order[i];
+        if (module_loaded(path)) {
+            logf_("insmod %s already loaded, skip", path);
+            g_insmod_ok++;
+            continue;
+        }
+        long long remain = deadline - now_ms();
+        if (remain <= 0) {
+            logf_("insmod budget exhausted, %d modules not attempted",
+                  g_ko_n - i);
+            break;
+        }
+        g_insmod_path = path;
+        int timeout = remain < 3000 ? (int)remain : 3000;
+        int rc = fork_timeout("insmod", insmod_child, timeout);
+        if (rc == 0 || rc == EEXIST) {
+            if (rc == EEXIST)
+                logf_("insmod %s EEXIST (already loaded)", path);
+            g_insmod_ok++;
+            int c = card_count();
+            logf_("insmod %s done, cards now=%d", path, c);
+            if (c > 0) {
+                logf_("insmod card appeared, stopping chain early");
+                break;
+            }
+        } else {
+            g_insmod_fail++;
+            logf_("insmod %s FAILED rc=%d (%s), stopping chain, %d "
+                  "modules not attempted", path, rc,
+                  rc == -2 ? "timeout" : strerror(rc), g_ko_n - i - 1);
+            break;
+        }
+    }
+    logf_("insmod summary ok=%d fail=%d candidates=%d", g_insmod_ok,
+          g_insmod_fail, g_ko_candidates);
+}
+
+/* (4) Ordered bind experiment (media10). Media9 bound in sysfs
+ * enumeration order and every attempt returned errno19, with
+ * snd_audio_dsp's probe demonstrably running (DAIs registered,
+ * then adsp mblock NULL). Order here follows the dependency chain
+ * adsp_core0 -> audio_sram -> snd_audio_dsp -> sound (machine
+ * driver last, once its components exist), card check after every
+ * step. If a plain bind fails but the intended driver exists,
+ * retry once via driver_override (forces match; distinguishes
+ * of-match failure from probe returning -ENODEV), clearing the
+ * override afterwards if still unbound. Override is only ever set
+ * to the device's intended driver -- never e.g. the mt6359-sound
+ * codec driver onto the sound machine device. Runs in a forked
+ * child (bind can block in probe); per-step results go to
+ * /data/wpe/audio-probe-bind.txt for the parent VERDICT. */
+static int bind_try(const char *dev, const char *drv, const char *how) {
+    char path[1024], bound[128];
+    snprintf(path, sizeof(path), "/sys/bus/platform/drivers/%s/bind",
+             drv);
+    int e = write_sysfs_logged("bind", path, dev);
+    int is_bound = bound_driver_name(dev, bound, sizeof(bound));
+    logf_("bind[%s] %s -> %s errno=%d bound_driver=%s cards=%d", how,
+          dev, drv, e, bound, card_count());
+    (void)is_bound;
+    return e;
+}
+static void bind_child(void) {
+    /* Discover an audio_sram-ish driver name if the obvious one is
+     * absent (media9: no driver name matched its modalias). */
+    static char sram_drv[128] = "audio_sram";
+    if (!driver_present(sram_drv)) {
+        ap_dir *d = ap_opendir("/sys/bus/platform/drivers");
+        if (d) {
+            struct dirent *e;
+            while ((e = ap_readdir(d)) != NULL) {
+                if (name_has(e->d_name, "sram") &&
+                    (name_has(e->d_name, "audio") ||
+                     name_has(e->d_name, "afe") ||
+                     name_has(e->d_name, "adsp"))) {
+                    snprintf(sram_drv, sizeof(sram_drv), "%s",
+                             e->d_name);
+                    break;
+                }
+            }
+            ap_closedir(d);
+        }
+    }
+    struct bind_step {
+        const char *dev;
+        const char *drivers[3];
+        const char *override_drv; /* intended driver only, or NULL */
+    };
+    const struct bind_step steps[] = {
+        { "10800000.adsp_core0",
+          { "adsp_core0", "adsp_core_0", NULL }, "adsp_core0" },
+        { "11212000.audio_sram", { sram_drv, NULL, NULL }, sram_drv },
+        { "snd_audio_dsp", { "snd_audio_dsp", NULL, NULL },
+          "snd_audio_dsp" },
+        { "sound", { "mt6853-mt6359", "mt6359-sound", NULL },
+          "mt6853-mt6359" },
+        { "mt6359-misc", { "mt6359-misc", NULL, NULL }, NULL },
+        { "mt6359-regulator", { "mt6359-regulator", NULL, NULL },
+          NULL },
+    };
+    mkdir("/data/wpe", 0755);
+    int rfd = open(result_path_buf("audio-probe-bind.txt"),
+                   O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (rfd < 0)
+        logf_("bind result file open FAILED errno=%d %s", errno,
+              strerror(errno));
+    for (unsigned s = 0; s < sizeof(steps) / sizeof(steps[0]); s++) {
+        const struct bind_step *st = &steps[s];
+        char bound[128], path[1024];
+        int final_errno = -1, drv_present = 0;
+        if (!exists_path((snprintf(path, sizeof(path),
+                                   "/sys/bus/platform/devices/%s",
+                                   st->dev), path))) {
+            logf_("bind-step %s device absent, skip", st->dev);
+            continue;
+        }
+        if (bound_driver_name(st->dev, bound, sizeof(bound))) {
+            logf_("bind-step %s already bound driver=%s cards=%d",
+                  st->dev, bound, card_count());
+            final_errno = 0; drv_present = 1;
+        } else {
+            snprintf(path, sizeof(path),
+                     "/sys/bus/platform/devices/%s/uevent", st->dev);
+            write_sysfs_logged("bind-uevent", path, "add");
+            usleep(100000);
+            if (bound_driver_name(st->dev, bound, sizeof(bound))) {
+                logf_("bind-step %s bound after uevent driver=%s "
+                      "cards=%d", st->dev, bound, card_count());
+                final_errno = 0; drv_present = 1;
+            }
+            for (int i = 0; final_errno != 0 && st->drivers[i]; i++) {
+                if (!driver_present(st->drivers[i])) {
+                    logf_("bind-step %s driver %s ABSENT from kernel",
+                          st->dev, st->drivers[i]);
+                    continue;
+                }
+                drv_present = 1;
+                final_errno = bind_try(st->dev, st->drivers[i],
+                                       "plain");
+                usleep(100000);
+                if (bound_driver_name(st->dev, bound, sizeof(bound)))
+                    final_errno = 0;
+            }
+            if (final_errno != 0 && st->override_drv &&
+                driver_present(st->override_drv)) {
+                drv_present = 1;
+                snprintf(path, sizeof(path),
+                         "/sys/bus/platform/devices/%s/driver_override",
+                         st->dev);
+                if (write_sysfs_logged("bind-override", path,
+                                       st->override_drv) == 0) {
+                    snprintf(path, sizeof(path),
+                             "/sys/bus/platform/devices/%s/uevent",
+                             st->dev);
+                    write_sysfs_logged("bind-uevent", path, "add");
+                    usleep(100000);
+                    if (!bound_driver_name(st->dev, bound,
+                                           sizeof(bound)))
+                        final_errno = bind_try(st->dev,
+                                               st->override_drv,
+                                               "override");
+                    else
+                        final_errno = 0;
+                    usleep(100000);
+                    if (bound_driver_name(st->dev, bound,
+                                          sizeof(bound))) {
+                        final_errno = 0;
+                        logf_("bind-step %s bound via override "
+                              "driver=%s cards=%d (override left set)",
+                              st->dev, bound, card_count());
+                    } else {
+                        snprintf(path, sizeof(path),
+                                 "/sys/bus/platform/devices/%s/"
+                                 "driver_override", st->dev);
+                        write_sysfs_logged("bind-override-clear",
+                                           path, "\n");
+                    }
+                }
+            }
+        }
+        bound_driver_name(st->dev, bound, sizeof(bound));
+        logf_("bind-step %s final errno=%d driver_present=%d "
+              "bound_driver=%s cards=%d", st->dev, final_errno,
+              drv_present, bound, card_count());
+        if (rfd >= 0) {
+            char line[256];
+            int len = snprintf(line, sizeof(line), "%s %d %d %d\n",
+                               st->dev, final_errno, drv_present,
+                               card_count());
+            if (write(rfd, line, (size_t)len) < 0) { /* logged */ }
+        }
+        if (card_count() > 0) {
+            logf_("bind-step card appeared after %s, stopping "
+                  "sequence", st->dev);
+            break;
+        }
+    }
+    if (rfd >= 0) close(rfd);
+    /* Any other driverless audio platform device: uevent only,
+     * bounded, no forced binds outside the named sequence. */
+    for (int i = 0; i < g_plat_n; i++) {
+        char bound[128];
+        if (bound_driver_name(g_plat[i], bound, sizeof(bound)))
+            continue;
+        int named = 0;
+        for (unsigned s = 0; s < sizeof(steps) / sizeof(steps[0]); s++)
+            if (!strcmp(g_plat[i], steps[s].dev)) named = 1;
+        if (named) continue;
+        char path[1024];
+        snprintf(path, sizeof(path),
+                 "/sys/bus/platform/devices/%s/uevent", g_plat[i]);
+        write_sysfs_logged("bind-uevent-other", path, "add");
+        bound_driver_name(g_plat[i], bound, sizeof(bound));
+        logf_("bind-other %s bound_driver=%s cards=%d", g_plat[i],
+              bound, card_count());
+    }
+}
+/* Parent side: read bind_child's per-step results for VERDICT. */
+static void bind_results_read(void) {
+    ap_file *f = ap_fopen_r(result_path_buf("audio-probe-bind.txt"));
+    if (!f) {
+        logf_("bind results absent (%s)", strerror(errno));
+        return;
+    }
+    char line[256];
+    while (ap_fgets(line, sizeof(line), f)) {
+        char dev[128]; int e, present, cards;
+        if (sscanf(line, "%127s %d %d %d", dev, &e, &present,
+                   &cards) != 4)
+            continue;
+        logf_("bind-result %s errno=%d driver_present=%d cards=%d",
+              dev, e, present, cards);
+        if (!strcmp(dev, "sound")) g_bind_sound_errno = e;
+        else if (!strcmp(dev, "10800000.adsp_core0"))
+            g_bind_adsp_errno = e;
+        else if (!strcmp(dev, "snd_audio_dsp"))
+            g_bind_snd_dsp_errno = e;
+        else if (!strcmp(dev, "11212000.audio_sram"))
+            g_bind_sram_errno = e;
+    }
+    ap_fclose(f);
+}
+
+/* Create any missing /dev/snd nodes from sys/class/sound dev files.
+ * Media8 only did this when /dev/snd was empty, but seq+timer exist
+ * even with no card, so controlC0/pcm nodes would never be made. */
+static void ensure_snd_nodes(void) {
+    if (!on_device()) {
+        logf_("mknod skipped (not on device)");
+        g_snd_nodes = list_matching("/dev/snd", NULL);
+        return;
+    }
+    ap_dir *d = ap_opendir("/sys/class/sound");
+    if (!d) {
+        logf_("mknod: no /sys/class/sound (%s)", strerror(errno));
+        return;
+    }
+    mkdir("/dev/snd", 0755);
+    struct dirent *e; int made = 0, present = 0;
+    while ((e = ap_readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        char node[1024];
+        snprintf(node, sizeof(node), "/dev/snd/%s", e->d_name);
+        if (exists_path(node)) { present++; continue; }
+        char devpath[1024], buf[64] = {0};
+        snprintf(devpath, sizeof(devpath), "/sys/class/sound/%s/dev",
+                 e->d_name);
+        if (read_first_line(devpath, buf, sizeof(buf)) != 0) continue;
+        unsigned maj = 0, min = 0;
+        if (sscanf(buf, "%u:%u", &maj, &min) != 2) continue;
+        if (mknod(node, S_IFCHR | 0666, makedev(maj, min)) == 0) {
+            logf_("mknod %s %u:%u OK", node, maj, min); made++;
+        } else {
+            logf_("mknod %s %u:%u FAILED errno=%d %s", node, maj, min,
+                  errno, strerror(errno));
+        }
+    }
+    ap_closedir(d);
+    logf_("mknod: created=%d already_present=%d", made, present);
+    g_snd_nodes = list_matching("/dev/snd", NULL);
+}
+
+/* ---- mixer / PCM (only meaningful once a card exists) ----------- */
+
+
+/* ---- vendor mixer_paths.xml speaker route (media22) -------------
+ * The heuristic below only flips speaker/amp-named controls. On MTK
+ * the FE->codec connection lives in controls like
+ * "ADDA_DL_CH1 DL1_CH1" (enum Off/On) that no speaker heuristic
+ * touches, so a registered card + PCM can still be silent. The
+ * vendor mixer_paths.xml speaker paths are the exact route the
+ * audio HAL applies; replay them verbatim. */
+static char *read_whole(const char *path, long cap) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    char *buf = malloc((size_t)cap + 1);
+    if (!buf) { fclose(f); return NULL; }
+    size_t n = fread(buf, 1, (size_t)cap, f);
+    fclose(f);
+    buf[n] = 0;
+    return buf;
+}
+static int attr_val(const char *tag, const char *attr, char *out,
+                    size_t sz) {
+    char pat[32];
+    snprintf(pat, sizeof(pat), "%s=\"", attr);
+    const char *p = strstr(tag, pat);
+    if (!p) return 0;
+    p += strlen(pat);
+    const char *e = strchr(p, '"');
+    if (!e || (size_t)(e - p) >= sz) return 0;
+    memcpy(out, p, (size_t)(e - p));
+    out[e - p] = 0;
+    return 1;
+}
+static int g_paths_applied;
+static void apply_one_ctl(struct mixer *mx, const char *tag) {
+    char name[128], value[128], ids[16];
+    if (!attr_val(tag, "name", name, sizeof(name)) ||
+        !attr_val(tag, "value", value, sizeof(value)))
+        return;
+    struct mixer_ctl *ctl = mixer_get_ctl_by_name(mx, name);
+    if (!ctl) {
+        logf_("mixer_paths ctl '%s' ABSENT (value %s)", name, value);
+        return;
+    }
+    int id = attr_val(tag, "id", ids, sizeof(ids)) ? atoi(ids) : -1;
+    enum mixer_ctl_type type = mixer_ctl_get_type(ctl);
+    int rc;
+    char *end = NULL;
+    long num = strtol(value, &end, 10);
+    if (type == MIXER_CTL_TYPE_ENUM && !(end && *end == 0 && id < 0)) {
+        rc = mixer_ctl_set_enum_by_string(ctl, value);
+    } else if (end && *end == 0) {
+        if (id >= 0) {
+            rc = mixer_ctl_set_value(ctl, (unsigned)id, (int)num);
+        } else {
+            rc = 0;
+            unsigned nv = mixer_ctl_get_num_values(ctl);
+            for (unsigned i = 0; i < nv; i++) {
+                int r = mixer_ctl_set_value(ctl, i, (int)num);
+                if (r) rc = r;
+            }
+        }
+    } else {
+        rc = mixer_ctl_set_enum_by_string(ctl, value);
+    }
+    logf_("mixer_paths set '%s'=%s rc=%d now=%d", name, value, rc,
+          mixer_ctl_get_value(ctl, 0));
+    if (rc == 0) { g_route_set++; g_paths_applied++; }
+}
+/* Find <path name="want"> ... </path> and apply its ctl children,
+ * recursing into nested <path name="x"/> includes. */
+static void apply_path(struct mixer *mx, const char *xml,
+                       const char *want, int depth) {
+    if (depth > 4) return;
+    char pat[160];
+    snprintf(pat, sizeof(pat), "<path name=\"%s\"", want);
+    /* Skip self-closing includes of the same name; the definition
+     * is the occurrence with a body. */
+    const char *p = xml, *tag_end = NULL;
+    while ((p = strstr(p, pat)) != NULL) {
+        tag_end = strchr(p, '>');
+        if (!tag_end) return;
+        if (tag_end > p && tag_end[-1] == '/') { p = tag_end + 1; continue; }
+        break;
+    }
+    if (!p) {
+        if (depth == 0) logf_("mixer_paths path '%s' not found", want);
+        return;
+    }
+    const char *end = strstr(tag_end, "</path>");
+    if (!end) return;
+    logf_("mixer_paths applying path '%s' (depth %d)", want, depth);
+    const char *cur = tag_end;
+    while (cur < end) {
+        const char *ctl = strstr(cur, "<ctl ");
+        const char *inc = strstr(cur, "<path ");
+        if (inc && inc < end && (!ctl || inc < ctl)) {
+            char incname[128];
+            const char *ie = strchr(inc, '>');
+            if (!ie || ie > end) break;
+            char tag[256];
+            size_t tl = (size_t)(ie - inc) < sizeof(tag) - 1
+                            ? (size_t)(ie - inc) : sizeof(tag) - 1;
+            memcpy(tag, inc, tl); tag[tl] = 0;
+            if (attr_val(tag, "name", incname, sizeof(incname)))
+                apply_path(mx, xml, incname, depth + 1);
+            cur = ie + 1;
+        } else if (ctl && ctl < end) {
+            const char *ce = strchr(ctl, '>');
+            if (!ce || ce > end) break;
+            char tag[384];
+            size_t tl = (size_t)(ce - ctl) < sizeof(tag) - 1
+                            ? (size_t)(ce - ctl) : sizeof(tag) - 1;
+            memcpy(tag, ctl, tl); tag[tl] = 0;
+            apply_one_ctl(mx, tag);
+            cur = ce + 1;
+        } else break;
+    }
+}
+static void apply_mixer_paths(struct mixer *mx) {
+    static const char *const dirs[] = {
+        "/vendor/etc", "/odm/etc", "/vendor/etc/audio", NULL
+    };
+    static const char *const want[] = {
+        "speaker", "deep-buffer-playback speaker",
+        "primary-playback speaker", "fast-playback speaker", NULL
+    };
+    for (int d = 0; dirs[d]; d++) {
+        ap_dir *dir = ap_opendir(dirs[d]);
+        if (!dir) continue;
+        struct dirent *e;
+        while ((e = ap_readdir(dir)) != NULL) {
+            if (!strcasestr(e->d_name, "mixer_paths") ||
+                !strcasestr(e->d_name, ".xml"))
+                continue;
+            char path[1024];
+            snprintf(path, sizeof(path), "%s/%s", dirs[d], e->d_name);
+            char *xml = read_whole(path, 1 << 20);
+            if (!xml) continue;
+            logf_("mixer_paths file %s (%zu B)", path, strlen(xml));
+            for (int w = 0; want[w]; w++)
+                apply_path(mx, xml, want[w], 0);
+            free(xml);
+        }
+        ap_closedir(dir);
+    }
+    logf_("mixer_paths applied ctls=%d", g_paths_applied);
+}
+
+static void mixer_dump_and_route(void) {
+    struct mixer *mx = NULL;
+    int card = -1;
+    for (int c = 0; c < 4; c++) {
+        mx = mixer_open((unsigned)c);
+        if (mx) { card = c; break; }
+        logf_("mixer_open(%d) FAILED errno=%d %s", c, errno,
+              strerror(errno));
+        if (card_count() <= c) break;
+    }
+    if (!mx) return;
+    g_pcm_card = card;
+    unsigned n = mixer_get_num_ctls(mx);
+    g_mixer_ctls = (int)n;
+    logf_("mixer card%d ctls=%u", card, n);
+    int route = !env_off("WPE_AUDIO_PROBE_ROUTE");
+    for (unsigned i = 0; i < n && i < 400; i++) {
+        struct mixer_ctl *ctl = mixer_get_ctl(mx, i);
+        if (!ctl) continue;
+        const char *name = mixer_ctl_get_name(ctl);
+        enum mixer_ctl_type type = mixer_ctl_get_type(ctl);
+        unsigned nv = mixer_ctl_get_num_values(ctl);
+        int v0 = nv ? mixer_ctl_get_value(ctl, 0) : -1;
+        if (type == MIXER_CTL_TYPE_ENUM) {
+            char enums[256] = {0};
+            for (unsigned k = 0; k < 8; k++) {
+                const char *s = mixer_ctl_get_enum_string(ctl, k);
+                if (!s) break;
+                strncat(enums, k ? "|" : "",
+                        sizeof(enums) - strlen(enums) - 1);
+                strncat(enums, s, sizeof(enums) - strlen(enums) - 1);
+            }
+            logf_("mixer ctl[%u] '%s' type=enum nvals=%u val=%d enums=%s",
+                  i, name, nv, v0, enums);
+        } else {
+            logf_("mixer ctl[%u] '%s' type=%s nvals=%u val=%d", i, name,
+                  mixer_ctl_get_type_string(ctl), nv, v0);
+        }
+        if (!route || !name) continue;
+        int speakerish = (name_has(name, "speaker") ||
+                          name_has(name, "amp") ||
+                          name_has(name, "tfa") ||
+                          name_has(name, "dl1") ||
+                          name_has(name, "rt5509")) &&
+                         !name_has(name, "headset") &&
+                         !name_has(name, "earpiece") &&
+                         !name_has(name, "receiver") &&
+                         !name_has(name, "headphone");
+        if (!speakerish) continue;
+        if (type == MIXER_CTL_TYPE_INT &&
+            (name_has(name, "speaker") || name_has(name, "dl1")) &&
+            (name_has(name, "volume") || name_has(name, "gain"))) {
+            int lo = mixer_ctl_get_range_min(ctl);
+            int hi = mixer_ctl_get_range_max(ctl);
+            int target = lo + (hi - lo) * 3 / 4;
+            if (v0 < target) {
+                int rc = 0;
+                for (unsigned vi = 0; vi < nv; vi++) {
+                    int r = mixer_ctl_set_value(ctl, vi, target);
+                    if (r) rc = r;
+                }
+                logf_("route set int '%s' %d->%d (range %d..%d) rc=%d",
+                      name, v0, target, lo, hi, rc);
+                if (rc == 0) g_route_set++;
+            }
+        } else if (type == MIXER_CTL_TYPE_BOOL && v0 == 0) {
+            int rc = mixer_ctl_set_value(ctl, 0, 1);
+            logf_("route set bool '%s' 0->1 rc=%d now=%d", name, rc,
+                  mixer_ctl_get_value(ctl, 0));
+            if (rc == 0) g_route_set++;
+        } else if (type == MIXER_CTL_TYPE_ENUM) {
+            for (unsigned k = 0; k < 8; k++) {
+                const char *s = mixer_ctl_get_enum_string(ctl, k);
+                if (!s) break;
+                if (name_has(s, "speaker") || !strcasecmp(s, "on") ||
+                    name_has(s, "classd") || name_has(s, "classab")) {
+                    if ((int)k == v0) break;
+                    int rc = mixer_ctl_set_enum_by_string(ctl, s);
+                    logf_("route set enum '%s' ->'%s' rc=%d now=%d",
+                          name, s, rc, mixer_ctl_get_value(ctl, 0));
+                    if (rc == 0) g_route_set++;
+                    break;
+                }
+            }
+        }
+    }
+    if (route) apply_mixer_paths(mx);
+    mixer_close(mx);
+    logf_("mixer route writes ok=%d (route=%d)", g_route_set, route);
+}
+
+static void pcm_child(void) {
+    static const struct { unsigned rate, ch; } cfgs[] = {
+        {48000, 2}, {44100, 2}, {48000, 1}, {16000, 1},
+    };
+    int card = g_pcm_card >= 0 ? g_pcm_card : 0;
+    int sine = !env_off("WPE_AUDIO_PROBE_SINE");
+    /* Playback devices from /proc/asound/pcm ("00-00: name : ...
+     * playback N"); DSP/offload-named devices are skipped -- with
+     * the ADSP unloaded their gen_pool is NULL and opening one may
+     * crash the kernel path. Fallback dev 0..3 if unparsable. */
+    unsigned devs[16]; int ndevs = 0;
+    {
+        FILE *f = fopen("/proc/asound/pcm", "r");
+        char line[256];
+        while (f && fgets(line, sizeof(line), f)) {
+            int c = -1, dv = -1;
+            if (sscanf(line, "%d-%d:", &c, &dv) != 2 || c != card)
+                continue;
+            if (!strcasestr(line, "playback")) continue;
+            if (strcasestr(line, "dsp") || strcasestr(line, "offload") ||
+                strcasestr(line, "a2dp") || strcasestr(line, "voip")) {
+                logf_("pcm dev%d skipped (DSP-named): %s", dv, line);
+                continue;
+            }
+            if (ndevs < 16) devs[ndevs++] = (unsigned)dv;
+        }
+        if (f) fclose(f);
+    }
+    if (ndevs == 0) { devs[0]=0; devs[1]=1; devs[2]=2; devs[3]=3; ndevs=4; }
+    logf_("pcm trying %d playback devs on card%d, first=%u", ndevs,
+          card, devs[0]);
+    for (int di = 0; di < ndevs; di++) { unsigned dev = devs[di];
+        for (unsigned c = 0; c < sizeof(cfgs) / sizeof(cfgs[0]); c++) {
+            struct pcm_config cfg = {0};
+            cfg.channels = cfgs[c].ch;
+            cfg.rate = cfgs[c].rate;
+            cfg.period_size = 1024;
+            cfg.period_count = 4;
+            cfg.format = PCM_FORMAT_S16_LE;
+            struct pcm *pcm = pcm_open((unsigned)card, dev, PCM_OUT, &cfg);
+            if (!pcm) {
+                logf_("pcm_open card%d dev%u %uHz %uch -> NULL errno=%d %s",
+                      card, dev, cfg.rate, cfg.channels, errno,
+                      strerror(errno));
+                continue;
+            }
+            if (!pcm_is_ready(pcm)) {
+                logf_("pcm_open card%d dev%u %uHz %uch NOT READY: %s",
+                      card, dev, cfg.rate, cfg.channels,
+                      pcm_get_error(pcm));
+                pcm_close(pcm);
+                continue;
+            }
+            logf_("pcm_open card%d dev%u %uHz %uch READY (sine=%d)",
+                  card, dev, cfg.rate, cfg.channels, sine);
+            int wrc = 0;
+            if (sine) {
+                unsigned frames = cfg.rate * 6 / 10; /* 0.6 s */
+                static short sine_buf[48000 * 6 / 10 * 2];
+                short *buf = sine_buf;
+                for (unsigned i = 0; i < frames; i++) {
+                    double t = (double)i / cfg.rate;
+                    double env = i < 480 ? i / 480.0
+                                 : (frames - i < 480
+                                        ? (frames - i) / 480.0 : 1.0);
+                    short s = (short)(12000 * env *
+                                      sin(2 * M_PI * 440 * t));
+                    for (unsigned ch = 0; ch < cfg.channels; ch++)
+                        buf[i * cfg.channels + ch] = s;
+                }
+                long long t0 = now_ms();
+                unsigned done = 0;
+                while (done < frames && wrc == 0) {
+                    unsigned chunk = frames - done > 1024
+                                         ? 1024 : frames - done;
+                    int r = pcm_writei(pcm, buf + done * cfg.channels,
+                                       chunk);
+                    if (r < 0) { wrc = r; break; }
+                    done += chunk;
+                }
+                logf_("pcm_writei sine440 card%d dev%u frames=%u/%u rc=%d "
+                      "err='%s' elapsed=%lld ms (expect ~600 if really "
+                      "playing)", card, dev, done, frames, wrc,
+                      pcm_get_error(pcm), now_ms() - t0);
+            }
+            int tfd = open(result_path_buf("audio-probe-pcm.txt"),
+                           O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (tfd >= 0) {
+                char tb[64];
+                int tl = snprintf(tb, sizeof(tb), "%d %u %d\n", card,
+                                  dev, wrc);
+                if (write(tfd, tb, (size_t)tl) < 0) { /* parent logs */ }
+                close(tfd);
+            }
+            pcm_close(pcm);
+            return;
+        }
+    }
+    logf_("pcm: NO dev/config combination opened ready on card%d", card);
+}
+
+/* ---- HAL dlopen evidence + service spawn ------------------------ */
+
+
+/* media22: tfa98xx amp may be unbound because its .cnt firmware
+ * was unreachable at kernel probe time (vendor not mounted yet).
+ * After staging firmware into /lib/firmware, retry the i2c bind. */
+static void tfa_bind_retry(void) {
+    ap_dir *d = ap_opendir("/sys/bus/i2c/devices");
+    if (!d) return;
+    struct dirent *e;
+    while ((e = ap_readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        char path[1024], name[128] = {0};
+        snprintf(path, sizeof(path), "/sys/bus/i2c/devices/%s/name",
+                 e->d_name);
+        read_first_line(path, name, sizeof(name));
+        if (!name_has(name, "tfa98")) continue;
+        snprintf(path, sizeof(path), "/sys/bus/i2c/devices/%s/driver",
+                 e->d_name);
+        char link[512] = {0};
+        if (readlink(path, link, sizeof(link) - 1) > 0) {
+            logf_("tfa %s already bound driver=%s", e->d_name, link);
+            g_tfa_bound = 1;
+            continue;
+        }
+        static const char *const drvs[] = { "tfa98xx", "tfa9894", NULL };
+        for (int i = 0; drvs[i]; i++) {
+            snprintf(path, sizeof(path),
+                     "/sys/bus/i2c/drivers/%s/bind", drvs[i]);
+            int fd = open(path, O_WRONLY);
+            if (fd < 0) {
+                logf_("tfa bind %s via %s open FAILED errno=%d %s",
+                      e->d_name, drvs[i], errno, strerror(errno));
+                continue;
+            }
+            ssize_t w = write(fd, e->d_name, strlen(e->d_name));
+            int er = errno; close(fd);
+            logf_("tfa bind %s via %s write=%zd errno=%d %s",
+                  e->d_name, drvs[i], w, w < 0 ? er : 0,
+                  w < 0 ? strerror(er) : "ok");
+            if (w >= 0) { g_tfa_bound = 1; break; }
+        }
+    }
+    ap_closedir(d);
+}
+
+static void hal_dlopen_child(void) {
+    /* Trimmed vs media8: only the primary HAL + HIDL impl are
+     * decisive, and the log budget is needed for kernel evidence. */
+    static const char *const want[] = {
+        "audio.primary.", "android.hardware.audio@5.0-impl", NULL
+    };
+    static const char *const dirs[] = {
+        "/vendor/lib64/hw", "/vendor/lib/hw", NULL
+    };
+    for (int di = 0; dirs[di]; di++) {
+        ap_dir *d = ap_opendir(dirs[di]);
+        if (!d) continue;
+        struct dirent *e; int tried = 0;
+        while ((e = ap_readdir(d)) != NULL && tried < 6) {
+            if (!strstr(e->d_name, ".so")) continue;
+            if (!contains_any(e->d_name, want)) continue;
+            char path[1024];
+            snprintf(path, sizeof(path), "%s/%s", dirs[di], e->d_name);
+            int machine = 0;
+            int cls = elf_class(path, &machine);
+            dlerror();
+            void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+            logf_("hal dlopen %s elf_class=%d machine=%d -> %p %s",
+                  path, cls, machine, h, h ? "" : (dlerror() ?: "?"));
+            tried++;
+            if (!h) continue;
+            static const char *const syms[] = {
+                "HIDL_FETCH_IDevicesFactory", "HIDL_FETCH_IDevice",
+                "HMI", NULL
+            };
+            for (int s = 0; syms[s]; s++)
+                logf_("hal sym %s %s = %p", e->d_name, syms[s],
+                      dlsym(h, syms[s]));
+        }
+        ap_closedir(d);
+    }
+}
+
+static int process_running(const char *needle) {
+    ap_dir *d = ap_opendir("/proc");
+    if (!d) return 0;
+    struct dirent *e; int found = 0;
+    while ((e = ap_readdir(d)) != NULL) {
+        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+        char path[512], buf[512] = {0};
+        snprintf(path, sizeof(path), "/proc/%s/cmdline", e->d_name);
+        int fd = open(path, O_RDONLY);
+        if (fd < 0) continue;
+        ssize_t n = read(fd, buf, sizeof(buf) - 1); close(fd);
+        if (n > 0 && strstr(buf, needle)) {
+            logf_("process %s pid=%s cmd=%.200s", needle, e->d_name, buf);
+            found = 1;
+        }
+    }
+    ap_closedir(d);
+    return found;
+}
+
+/* Spawn the audio HAL service with a clean environment.
+ * Media8 bug: LD_PRELOAD=/data/wpe/out/libwpe_shim.so (64-bit) was
+ * forced into this 32-bit executable and the linker refused to start
+ * it ("is 64-bit instead of 32-bit", exit 1). The shim only exists
+ * to intercept WPE/launcher calls; the HAL needs none of it, so
+ * LD_PRELOAD is stripped unconditionally and LD_LIBRARY_PATH is
+ * ordered by the service's actual ELF class. Left running if it
+ * stays up (it opens no PCM until a stream is created). */
+static void hal_spawn(void) {
+    if (g_hal_spawned) { logf_("hal spawn already attempted"); return; }
+    if (env_off("WPE_AUDIO_PROBE_HAL")) {
+        logf_("hal spawn skipped (env)");
+        return;
+    }
+    if (process_running("android.hardware.audio")) {
+        logf_("hal service already running");
+        g_hal_alive = 1; g_hal_spawned = 1;
+        return;
+    }
+    ap_dir *d = ap_opendir("/vendor/bin/hw");
+    char svc[1024] = {0};
+    if (d) {
+        struct dirent *e;
+        while ((e = ap_readdir(d)) != NULL) {
+            if (name_has(e->d_name, "android.hardware.audio") &&
+                name_has(e->d_name, "service")) {
+                snprintf(svc, sizeof(svc), "/vendor/bin/hw/%s",
+                         e->d_name);
+                break;
+            }
+        }
+        ap_closedir(d);
+    }
+    if (!svc[0]) {
+        logf_("hal spawn: no android.hardware.audio*-service in "
+              "/vendor/bin/hw");
+        g_hal_spawned = 1;
+        return;
+    }
+    g_hal_spawned = 1;
+    int machine = 0;
+    g_hal_elf = elf_class(svc, &machine);
+    const char *inherited = getenv("LD_PRELOAD");
+    logf_("hal spawn path=%s elf_class=%d (%s) machine=%d "
+          "inherited_LD_PRELOAD='%s' -> stripped for HAL", svc, g_hal_elf,
+          g_hal_elf == 1 ? "32-bit" : g_hal_elf == 2 ? "64-bit" : "?",
+          machine, inherited ? inherited : "");
+    /* Stock rc post-fs-data dirs the HAL may expect. */
+    mkdir("/data/vendor", 0777);
+    if (mkdir("/data/vendor/audiohal", 0777) != 0 && errno != EEXIST)
+        logf_("hal mkdir /data/vendor/audiohal FAILED errno=%d %s",
+              errno, strerror(errno));
+    if (mkdir("/data/vendor/audiohal/audio_dump", 0777) != 0 &&
+        errno != EEXIST)
+        logf_("hal mkdir /data/vendor/audiohal/audio_dump FAILED "
+              "errno=%d %s", errno, strerror(errno));
+    /* Media9: HAL died "library android.hardware.bluetooth.audio@
+     * 2.0.so not found" -- an interface lib that may live in
+     * system_ext/product, neither of which was on the path. Log
+     * where it actually is, and cover those dirs. */
+    static const char *const bt_dirs[] = {
+        "/mnt/system/system/lib", "/mnt/system/system/lib64",
+        "/mnt/system/system_ext/lib", "/mnt/system/system_ext/lib64",
+        "/system_ext/lib", "/product/lib", "/mnt/product/lib",
+        "/vendor/lib", "/vendor/lib64", NULL
+    };
+    for (int i = 0; bt_dirs[i]; i++) {
+        char p[1024];
+        snprintf(p, sizeof(p), "%s/android.hardware.bluetooth.audio"
+                 "@2.0.so", bt_dirs[i]);
+        if (exists_path(p))
+            logf_("hal bt-audio-lib found %s", p);
+    }
+    const char *libpath =
+        g_hal_elf == 1
+            ? "/vendor/lib:/vendor/lib/hw:/mnt/system/system/lib:"
+              "/mnt/system/system_ext/lib:/system_ext/lib:"
+              "/product/lib:/mnt/product/lib:/system/lib:/odm/lib"
+            : "/vendor/lib64:/vendor/lib64/hw:"
+              "/mnt/system/system/lib64:/mnt/system/system_ext/lib64:"
+              "/system_ext/lib64:/product/lib64:/mnt/product/lib64:"
+              "/system/lib64:/odm/lib64";
+    logf_("hal LD_LIBRARY_PATH=%s", libpath);
+    pid_t pid = fork();
+    if (pid < 0) {
+        logf_("hal spawn fork FAILED %s", strerror(errno));
+        return;
+    }
+    if (pid == 0) {
+        setsid();
+        unsetenv("LD_PRELOAD");
+        unsetenv("WPE_LOG_SHIM");
+        unsetenv("WPE_EGL_SHIM");
+        setenv("LD_LIBRARY_PATH", libpath, 1);
+        setenv("PATH", "/vendor/bin:/system/bin:/system/xbin", 1);
+        setenv("ANDROID_DATA", "/data", 1);
+        setenv("ANDROID_ROOT", "/system", 1);
+        int lfd = open("/data/wpe/audio-service.log",
+                       O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (lfd >= 0) {
+            dup2(lfd, 1); dup2(lfd, 2);
+            if (lfd > 2) close(lfd);
+        }
+        execl(svc, svc, (char *)NULL);
+        fprintf(stderr, "audio-probe: hal execl %s FAILED errno=%d %s\n",
+                svc, errno, strerror(errno));
+        fflush(stderr);
+        _exit(127);
+    }
+    logf_("hal spawn pid=%d path=%s", (int)pid, svc);
+    for (int i = 0; i < 20; i++) {
+        usleep(100000);
+        int st; pid_t w = waitpid(pid, &st, WNOHANG);
+        if (w == pid) {
+            logf_("hal service pid=%d exited status=%d sig=%d after %d ms",
+                  (int)pid, WIFEXITED(st) ? WEXITSTATUS(st) : -1,
+                  WIFSIGNALED(st) ? WTERMSIG(st) : 0, (i + 1) * 100);
+            dump_file("/data/wpe/audio-service.log", 30);
+            return;
+        }
+    }
+    g_hal_alive = process_running("android.hardware.audio");
+    logf_("hal service pid=%d still alive after 2000 ms, proc-scan=%d "
+          "(left running)", (int)pid, g_hal_alive);
+    dump_file("/data/wpe/audio-service.log", 30);
+}
+
+int main(void) {
+    g_t0 = now_ms();
+    alarm(25); /* backstop; launcher kills at 15 s, phases self-bound */
+    logf_("start pid=%d uid=%d sine=%d hal=%d route=%d init=%d "
+          "insmod=%d on_device=%d", (int)getpid(), (int)getuid(),
+          !env_off("WPE_AUDIO_PROBE_SINE"),
+          !env_off("WPE_AUDIO_PROBE_HAL"),
+          !env_off("WPE_AUDIO_PROBE_ROUTE"),
+          !env_off("WPE_AUDIO_PROBE_INIT"),
+          !env_off("WPE_AUDIO_PROBE_INSMOD"), on_device());
+    inventory_userspace();
+    g_card_before = card_count();
+    inventory_kernel();
+    props_dump();
+    rc_scan();
+    g_dmesg_hits = dmesg_scan("boot", 0, 80);
+    logf_("phase inventory done cards=%d elapsed=%lld ms",
+          g_card_before, elapsed_ms());
+
+    int init = !env_off("WPE_AUDIO_PROBE_INIT") && on_device();
+    if (g_card_before <= 0 && init) {
+        stage_firmware();
+        insmod_all();
+        unlink(result_path_buf("audio-probe-bind.txt"));
+        if (card_count() <= 0 && g_plat_n > 0 && elapsed_ms() < 7000)
+            fork_timeout("bind", bind_child, 5000);
+        bind_results_read();
+        wait_card(1500, "post-init");
+        dump_cards("post-init");
+        ensure_snd_nodes();
+        /* Post-bind ASoC/deferred state: DAIs registered by a
+         * partially-probed snd_audio_dsp show up here even when
+         * the card never registers. */
+        if (elapsed_ms() < 10000)
+            debugfs_dump("post-bind");
+        if (elapsed_ms() < 11000 && g_dmesg_hits >= 0)
+            dmesg_scan("post-init", g_dmesg_hits, 60);
+    } else if (g_card_before <= 0) {
+        logf_("init skipped (env_off=%d on_device=%d)",
+              env_off("WPE_AUDIO_PROBE_INIT"), on_device());
+        ensure_snd_nodes();
+    } else {
+        ensure_snd_nodes();
+    }
+    g_card_after = card_count();
+
+    /* If still no card, the HAL itself may be what boots the audio
+     * DSP on stock; spawn it (fixed env) before giving up on PCM. */
+    if (g_card_after <= 0) {
+        hal_spawn();
+        if (g_hal_alive && wait_card(1000, "post-hal") > 0) {
+            dump_cards("post-hal");
+            ensure_snd_nodes();
+            g_card_after = card_count();
+        }
+    }
+
+    if (g_card_after > 0) {
+        /* Card exists but amp firmware/route may not: stage vendor
+         * firmware (tfa98xx .cnt) and retry amp bind first. */
+        if (!env_off("WPE_AUDIO_PROBE_INIT")) {
+            stage_firmware();
+            tfa_bind_retry();
+        }
+        mixer_dump_and_route();
+        unlink(result_path_buf("audio-probe-pcm.txt"));
+        fork_timeout("pcm", pcm_child, 5000);
+        int tfd = open(result_path_buf("audio-probe-pcm.txt"), O_RDONLY);
+        if (tfd >= 0) {
+            char tb[64] = {0};
+            ssize_t tn = read(tfd, tb, sizeof(tb) - 1);
+            close(tfd);
+            if (tn <= 0 || sscanf(tb, "%d %d %d", &g_pcm_card,
+                                  &g_pcm_dev, &g_pcm_write_rc) != 3)
+                g_pcm_dev = -1;
+        }
+    } else {
+        logf_("pcm skipped: no ALSA card (cards=%d); mixer/PCM would "
+              "only repeat media8 ENOENT", g_card_after);
+    }
+
+    if (elapsed_ms() < 10000)
+        fork_timeout("hal-dlopen", hal_dlopen_child, 3000);
+    else
+        logf_("hal-dlopen skipped (elapsed=%lld ms, deadline)",
+              elapsed_ms());
+    if (!g_hal_spawned) hal_spawn();
+
+    logf_("SUMMARY snd_nodes=%d mixer_ctls=%d route_set=%d pcm_dev=%d "
+          "pcm_write_rc=%d hal_alive=%d card_before=%d card_after=%d "
+          "pcm_card=%d ko_candidates=%d insmod_ok=%d insmod_fail=%d "
+          "fw_staged=%d hal_elf=%d dmesg_hits=%d elapsed_ms=%lld "
+          "drv_machine=%d drv_adsp_core0=%d drv_snd_dsp=%d "
+          "drv_sram=%d bind_sound_errno=%d bind_adsp_errno=%d "
+          "bind_snd_dsp_errno=%d bind_sram_errno=%d "
+          "deferred_audio=%d rsv_adsp=%d mblock_null=%d "
+          "lk_load=%d lk_sysram=%d tfa_bound=%d usb_audio_drv=%d "
+          "machine_fail=%d adsp_disable=%d",
+          g_snd_nodes, g_mixer_ctls, g_route_set, g_pcm_dev,
+          g_pcm_write_rc, g_hal_alive, g_card_before, g_card_after,
+          g_pcm_card, g_ko_candidates, g_insmod_ok, g_insmod_fail,
+          g_fw_staged, g_hal_elf, g_dmesg_hits, elapsed_ms(),
+          g_drv_machine, g_drv_adsp_core0, g_drv_snd_dsp, g_drv_sram,
+          g_bind_sound_errno, g_bind_adsp_errno, g_bind_snd_dsp_errno,
+          g_bind_sram_errno, g_deferred_audio, g_rsv_adsp,
+          g_mblock_null, g_lk_load, g_lk_sysram, g_tfa_bound,
+          g_usb_audio_drv, g_machine_fail, g_adsp_disable);
+    if (g_card_after > 0 && g_pcm_dev >= 0)
+        logf_("VERDICT card present and PCM opened card=%d dev=%d "
+              "write_rc=%d -- tinyalsa path viable, route/sink next",
+              g_pcm_card, g_pcm_dev, g_pcm_write_rc);
+    else if (g_card_after > 0)
+        logf_("VERDICT card present but no PCM dev opened -- mixer "
+              "dump + dmesg lines are the evidence; no sound/beep "
+              "is expected until a PCM dev opens and writes");
+    else if (g_drv_machine == 0)
+        logf_("VERDICT no ALSA card, class=(a) machine driver "
+              "mt6853-mt6359 ABSENT from kernel (drv_adsp_core0=%d "
+              "drv_snd_dsp=%d drv_sram=%d) -- no userspace probe "
+              "can register a card; no sound/beep expected. "
+              "Ceiling: kernel config/module or a different "
+              "machine driver is required",
+              g_drv_adsp_core0, g_drv_snd_dsp, g_drv_sram);
+    else if (g_bind_sound_errno == 0)
+        logf_("VERDICT no ALSA card although sound bound to the "
+              "machine driver (bind_adsp_errno=%d "
+              "bind_snd_dsp_errno=%d deferred_audio=%d "
+              "mblock_null=%d) -- card registration gated on a "
+              "missing component/DAPM link, see asoc/platforms+"
+              "codecs+dais dumps; no sound/beep expected until a "
+              "card registers", g_bind_adsp_errno,
+              g_bind_snd_dsp_errno, g_deferred_audio, g_mblock_null);
+    else if (g_deferred_audio > 0)
+        logf_("VERDICT no ALSA card, class=(c) deferred probe: "
+              "devices_deferred has %d audio lines (machine driver "
+              "present=%d bind_sound_errno=%d) -- a supplier "
+              "(clock/regulator/component) never probes in "
+              "recovery; no sound/beep expected until the deferred "
+              "supplier named above is provided",
+              g_deferred_audio, g_drv_machine, g_bind_sound_errno);
+    else if (g_lk_load == 0 || g_lk_sysram == 0)
+        logf_("VERDICT no ALSA card, class=(d) LK ADSP-load "
+              "injection missing (lk_load=%d lk_sysram=%d "
+              "tfa_bound=%d machine_fail=%d adsp_disable=%d "
+              "mblock_null=%d): LK loads the ADSP image and "
+              "injects DT load/sysram/sysram_size only in normal "
+              "boot; in recovery adsp_core0 probe returns "
+              "-ENODEV, reserve memory never initialises, "
+              "snd_audio_dsp probe fails after DAI registration "
+              "and the machine card never registers. No "
+              "sound/beep expected from userspace. Levers, in "
+              "risk order: (1) kernel binary patch decoupling "
+              "card registration from ADSP (snd_audio_dsp probe "
+              "return 0 / is_adsp_load stub), FE PCM + codec + "
+              "smartpa path only; (2) DT patch injecting "
+              "load/sysram so reserve memory initialises (ADSP "
+              "core then runs unloaded TCM -- hang risk); "
+              "(3) load ADSP firmware ourselves (image source "
+              "unproven). USB audio driver present=%d is the "
+              "only alternate output with kernel support",
+              g_lk_load, g_lk_sysram, g_tfa_bound, g_machine_fail,
+              g_adsp_disable, g_mblock_null, g_usb_audio_drv);
+    else
+        logf_("VERDICT no ALSA card, class=(b) drivers present "
+              "(machine=%d adsp_core0=%d snd_dsp=%d sram=%d) but "
+              "probe/bind failed (bind_sound_errno=%d "
+              "bind_adsp_errno=%d bind_snd_dsp_errno=%d "
+              "bind_sram_errno=%d deferred_audio=%d rsv_adsp=%d "
+              "mblock_null=%d hal_alive=%d) -- consistent with "
+              "ADSP reserved-memory mblock never set up in "
+              "recovery (snd_audio_dsp registers DAIs then probe "
+              "returns -ENODEV); no sound/beep expected. Ceiling: "
+              "until the adsp mblock/reserved-memory is "
+              "initialised (stock-init/coprocessor sequence) or "
+              "the machine driver probes without it, tinyalsa/HAL "
+              "have no card to open",
+              g_drv_machine, g_drv_adsp_core0, g_drv_snd_dsp,
+              g_drv_sram, g_bind_sound_errno, g_bind_adsp_errno,
+              g_bind_snd_dsp_errno, g_bind_sram_errno,
+              g_deferred_audio, g_rsv_adsp, g_mblock_null,
+              g_hal_alive);
+    logf_("done");
+    return 0;
+}

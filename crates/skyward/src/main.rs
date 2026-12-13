@@ -880,6 +880,7 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
     skyward_sys::kmsg(
         "bring-up: the phone's own programs and its keys start on a thread of their own; the pages start now",
     )?;
+    spawn_audio_probe();
     let sources = cfg.modules.sources.clone();
     std::thread::Builder::new()
         .name("bring-up".to_string())
@@ -890,6 +891,77 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
         })
         .context("start a thread to bring the phone's devices up")?;
     Ok(())
+}
+
+
+/// Run the ramdisk audio probe once, on its own thread, after the
+/// vendor partition is mounted: it inventories the ALSA card, stages
+/// the smart-amp firmware, applies the vendor speaker route from
+/// mixer_paths.xml and plays a 440 Hz test tone if a PCM device
+/// opens. Every probe line goes to the kernel log, so the recovery
+/// log alone shows whether a card registered and where sound stops.
+/// The probe binary is an overlay at /system/bin/audio-probe; where
+/// it is absent (other devices) this does nothing.
+#[cfg(target_os = "android")]
+fn spawn_audio_probe() {
+    use std::io::BufRead;
+    const PROBE: &str = "/system/bin/audio-probe";
+    if !Path::new(PROBE).exists() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("audio-probe".to_string())
+        .spawn(move || {
+            // The route and amp firmware live on the vendor
+            // partition, mounted during bring-up; wait for it.
+            for _ in 0..60 {
+                if Path::new("/vendor/etc").is_dir()
+                    && std::fs::read_dir("/vendor/etc")
+                        .map(|mut d| d.next().is_some())
+                        .unwrap_or(false)
+                {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+            let _ = skyward_sys::kmsg("audio-probe: starting from ramdisk");
+            let child = std::process::Command::new(PROBE)
+                .env("WPE_AUDIO_PROBE_HAL", "0")
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn();
+            let mut child = match child {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = skyward_sys::kmsg(&format!(
+                        "audio-probe: could not start: {e}"
+                    ));
+                    return;
+                }
+            };
+            if let Some(err) = child.stderr.take() {
+                for line in std::io::BufReader::new(err).lines() {
+                    match line {
+                        Ok(line) => {
+                            let _ = skyward_sys::kmsg(&line);
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+            match child.wait() {
+                Ok(st) => {
+                    let _ = skyward_sys::kmsg(&format!(
+                        "audio-probe: finished {st}"
+                    ));
+                }
+                Err(e) => {
+                    let _ = skyward_sys::kmsg(&format!(
+                        "audio-probe: wait failed: {e}"
+                    ));
+                }
+            }
+        });
 }
 
 /// Start the phone's own programs and then its keys, on a thread of their
