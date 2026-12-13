@@ -3695,7 +3695,7 @@ pub fn keyboard(c: &mut Canvas, t: &Theme, f: &Fonts, l: Lang, top: f32, layer: 
     // The return key is as wide as its word takes, of the room the space
     // bar can spare it.
     let inset = m.dp(KEY_WORD_INSET_DP);
-    let enter_w = (c.text_width(&f.heading, enter, m.sub_px) + inset * 2.0).clamp(kw * 2.2, kw * 3.6);
+    let enter_w = (c.text_width(&f.heading, enter, m.sub_px) + inset * 2.0).clamp(kw * 2.2, kw * 2.8);
     // The language key, left of the space bar, where the input method
     // is offered: pinyin on, or back to letters. It takes its width
     // out of the space bar, so the row keeps its shape when the key

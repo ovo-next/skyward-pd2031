@@ -151,7 +151,7 @@ pub const ENTRIES: &[Entry] = &[
         texts::vivo::TITLE,
         ADVANCED,
         Screen::VivoAutopatch,
-        tri("vivo fan su buding", "vivo fan su buding", "vivo anti-su patch"),
+        tri("vivo fan su buding", "vivo fan su buding", "vivo anti su patch"),
     ),
     partition("boot", INSTALL, Screen::Install),
     partition("init_boot", INSTALL, Screen::Install),

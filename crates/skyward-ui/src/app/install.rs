@@ -833,7 +833,7 @@ mod tests {
         let frame = app.frame(&f, &i);
         assert!(frame.canvas.h > screen * 3, "{} rows take more than three screens of {screen}", names.len());
         let ends: Vec<f32> = frame.hits.iter().map(|h| h.rect.y + h.rect.h).collect();
-        assert_eq!(frame.hits.len(), 48 + 3 + 1, "each partition, the slots to pick and the track to swipe");
+        assert_eq!(frame.hits.len(), 48 + 1, "each partition and the track to swipe; this phone has no slots to pick");
         assert!(ends.iter().all(|&end| end <= frame.canvas.h as f32), "all of it is on the page: {ends:?} of {}", frame.canvas.h);
         assert_eq!(frame.hits.last().map(|h| h.action), Some(Action::Confirm(Confirm::Flash)));
     }
@@ -895,7 +895,7 @@ mod tests {
         );
         // Nothing is chosen unasked, and nothing is written.
         assert_eq!(choice(&app).partition, None);
-        assert_eq!(swipe_to_flash(&mut app, &f, &i), Vec::<Effect>::new());
+        assert!(!app.frame(&f, &i).hits.iter().any(|h| h.action == Action::Confirm(Confirm::Flash)), "no track to swipe where nothing is chosen");
         // Tapping recovery, which the image does not fit, chooses nothing.
         app.act(Action::FlashPartition(0), 1000);
         assert_eq!(choice(&app).partition, None);
