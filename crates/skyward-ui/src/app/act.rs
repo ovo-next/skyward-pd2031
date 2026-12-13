@@ -793,11 +793,19 @@ impl App {
             }
             Action::ExportLogs => {
                 let (logs, storage) = (self.state.logs_chosen(), self.state.logs_to == 1);
-                if logs.is_empty() {
+                if self.state.logs_exporting.is_some() {
+                    // One export at a time: it runs on the runtime's own
+                    // thread, and the page shows how far it has come.
+                } else if logs.is_empty() {
                     self.say(l.pick(texts::toast::CHOOSE_LOGS), now);
                 } else if storage && !self.state.data.storage_open() {
                     self.say(l.pick(DECRYPT_FIRST), now);
                 } else {
+                    // Said at once, before the work starts: the export
+                    // itself is the runtime's, off the pages' thread, and
+                    // its steps are the phone's details and each log.
+                    self.state.logs_exporting = Some((0, logs.len() + 1));
+                    self.refresh();
                     return vec![Effect::ExportLogs { logs, storage }];
                 }
             }

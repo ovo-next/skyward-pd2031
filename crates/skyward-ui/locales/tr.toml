@@ -564,6 +564,7 @@ temporary_note = "/skyward/run/logs; adb pull ile bilgisayara kopyalanabilir"
 folder = "Skyward/logs klasörü"
 note = "Her dışa aktarma, yapıldığı zamana göre adlandırılan bir klasöre kaydedilir; modeli, sistem sürümünü ve açılış durumunu belirten device.txt de eklenir. Yeniden başlatma geçici klasörü boşaltır."
 export = "Dışa aktar"
+exporting = "Dışa aktarılıyor… {done}/{total}"
 
 [screenshot]
 saved = "Ekran görüntüsü galeriye kaydedildi"

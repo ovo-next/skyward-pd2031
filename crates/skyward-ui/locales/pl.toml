@@ -574,6 +574,7 @@ temporary_note = "/skyward/run/logs, skąd adb pull kopiuje na komputer"
 folder = "Folder Skyward/logs"
 note = "Każdy eksport trafia do folderu nazwanego czasem jego wykonania, razem z plikiem device.txt, który podaje model, wersję systemu i stan uruchomienia. Restart opróżnia folder tymczasowy."
 export = "Eksportuj"
+exporting = "Eksportowanie… {done}/{total}"
 
 [screenshot]
 saved = "Zrzut ekranu zapisano w galerii"

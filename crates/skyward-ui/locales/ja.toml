@@ -559,6 +559,7 @@ temporary_note = "/skyward/run/logs、adb pull でパソコンにコピーでき
 folder = "Skyward/logs フォルダ"
 note = "エクスポートのたびに、その日時を名前にしたフォルダへ保存されます。機種、システムのバージョン、起動の状態を記した device.txt も一緒に保存されます。再起動すると一時フォルダは空になります。"
 export = "エクスポート"
+exporting = "エクスポート中… {done}/{total}"
 
 [screenshot]
 saved = "スクリーンショットをギャラリーに保存しました"

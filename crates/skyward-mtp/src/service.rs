@@ -32,6 +32,14 @@ const GIVE_BACK: Duration = Duration::from_secs(10);
 /// transfer.
 const PORT_SWITCH: Duration = Duration::from_secs(5);
 
+/// The transaction an event that no command asked for carries, as the
+/// standard names it and the stock system sends it. An event carrying
+/// the last command's transaction, or none, is one a computer may pass
+/// over: internal storage offered when the screen lock opens, while the
+/// computer already has the function configured, then never appears on
+/// it until the cable is pulled and put back.
+const EVENT_TRANSACTION: u32 = 0xFFFF_FFFF;
+
 enum Message {
     /// Offer this storage, or none; the sender hears once nothing is under
     /// way in the storage offered before.
@@ -182,7 +190,7 @@ fn serve(port: &mut Port, mut r: Responder, mut mail: Mailbox) -> Result<()> {
     loop {
         if !port.enabled() && !port.wait_enabled()? {
             mail.collect();
-            if attend(port, &mut r, &mut mail, 0)? {
+            if attend(port, &mut r, &mut mail)? {
                 return Ok(());
             }
             continue;
@@ -199,19 +207,20 @@ fn serve(port: &mut Port, mut r: Responder, mut mail: Mailbox) -> Result<()> {
 }
 
 /// Do what the phone asked; whether it asked the thread to stop.
-fn attend(
-    port: &mut Port,
-    r: &mut Responder,
-    mail: &mut Mailbox,
-    transaction: u32,
-) -> Result<bool> {
+fn attend(port: &mut Port, r: &mut Responder, mail: &mut Mailbox) -> Result<bool> {
     while let Some(message) = mail.pending.pop_front() {
         match message {
             Message::Offer(storage, done) => {
+                let offered = storage.is_some();
                 let told = r.offer(storage).context("offer the storage")?;
+                let _ = kmsg(if offered {
+                    "mtp: internal storage is offered to the computer"
+                } else {
+                    "mtp: internal storage is withheld from the computer"
+                });
                 mail.stop.store(false, Ordering::Relaxed);
                 for e in told {
-                    port.event(e.code, transaction, e.param)?;
+                    port.event(e.code, EVENT_TRANSACTION, e.param)?;
                 }
                 // The phone may have given up waiting.
                 let _ = done.send(());
@@ -233,13 +242,13 @@ fn session(port: &mut Port, r: &mut Responder, mail: &mut Mailbox) -> Result<End
             Ok(Next::Command(bytes)) => bytes,
             Ok(Next::Changed) => {
                 for e in r.changes() {
-                    port.event(e.code, transaction, e.param)?;
+                    port.event(e.code, EVENT_TRANSACTION, e.param)?;
                 }
                 continue;
             }
             Ok(Next::Woken) => {
                 mail.collect();
-                if attend(port, r, mail, transaction)? {
+                if attend(port, r, mail)? {
                     return Ok(Ended::Stop);
                 }
                 continue;
@@ -276,7 +285,7 @@ fn session(port: &mut Port, r: &mut Responder, mail: &mut Mailbox) -> Result<End
             }
         }
         mail.collect();
-        if attend(port, r, mail, transaction)? {
+        if attend(port, r, mail)? {
             return Ok(Ended::Stop);
         }
     }
@@ -366,4 +375,23 @@ fn answer(
         None => {}
     }
     port.send_response(reply.code, cmd.transaction, &reply.params, &mut stop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codes::{container, event};
+    use crate::dataset;
+
+    #[test]
+    fn an_event_no_command_asked_for_carries_no_transaction() {
+        let bytes = dataset::short(
+            container::EVENT,
+            event::STORE_ADDED,
+            EVENT_TRANSACTION,
+            &[0x0001_0001],
+        );
+        assert_eq!(bytes.len(), 16);
+        assert_eq!(&bytes[8..12], &[0xFF, 0xFF, 0xFF, 0xFF]);
+    }
 }

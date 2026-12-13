@@ -71,15 +71,75 @@ pub fn set(config: &str, timeout: Duration) -> Result<()> {
 /// the port is set up.
 pub fn switch(config: &str, timeout: Duration) -> Result<()> {
     let holds_nothing = [prop("sys.usb.config"), prop("sys.usb.state")].iter().all(|held| held.as_deref() == Some("none"));
-    if !holds_nothing {
-        set("none", timeout)?;
+    let switched = (|| {
+        if !holds_nothing {
+            set("none", timeout)?;
+        }
+        if config == "none" {
+            return Ok(());
+        }
+        set(config, timeout)
+    })();
+    match switched {
+        Ok(()) => {
+            keep_controller_awake();
+            // A switch that worked is told with every layer as it stands,
+            // so a computer that still finds nothing can be told apart
+            // from a port that never offered it: the log of 2026-12-13
+            // had no line at all for file transfer coming up, and none
+            // to say which layer kept it from the computer.
+            let _ = kmsg(&format!("usb: the port offers {config}: {}", snapshot()));
+            Ok(())
+        }
+        Err(e) => {
+            let _ = kmsg(&format!(
+                "usb: the port did not take {config}: {e:#}: {}",
+                snapshot()
+            ));
+            Err(e)
+        }
     }
-    if config == "none" {
-        return Ok(());
-    }
-    set(config, timeout)?;
-    keep_controller_awake();
-    Ok(())
+}
+
+/// One line naming every layer between the computer and what the port
+/// offers, as init, the gadget and the controller each tell it: which
+/// function sits in each place of the configuration, whether adbd and
+/// the MTP function have their descriptors ready, and whether the
+/// controller is bound, configured and awake.
+pub fn snapshot() -> String {
+    let told = |name: &str| prop(name).unwrap_or_else(|| "-".into());
+    let controller = told("sys.usb.controller");
+    let read = |path: String| {
+        std::fs::read_to_string(&path)
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_else(|_| "-".into())
+    };
+    let function = |place: &str| {
+        std::fs::read_link(format!("/config/usb_gadget/g1/configs/b.1/{place}"))
+            .map(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.display().to_string())
+            })
+            .unwrap_or_else(|_| "-".into())
+    };
+    let udc = format!("/sys/class/udc/{controller}");
+    format!(
+        "config={} state={} ffs.ready={} ffs.mtp.ready={} adbd={} fastbootd={} \
+         f1={} f2={} gadget-udc={} udc-state={} power/control={} runtime={}",
+        told("sys.usb.config"),
+        told("sys.usb.state"),
+        told("sys.usb.ffs.ready"),
+        told("sys.usb.ffs.mtp.ready"),
+        told("init.svc.adbd"),
+        told("init.svc.fastbootd"),
+        function("f1"),
+        function("f2"),
+        read("/config/usb_gadget/g1/UDC".into()),
+        read(format!("{udc}/state")),
+        read(format!("{udc}/device/power/control")),
+        read(format!("{udc}/device/power/runtime_status")),
+    )
 }
 
 /// Keep the USB controller out of runtime suspend while the port offers
@@ -133,24 +193,48 @@ fn fallback(config: &str) -> Option<&'static str> {
     (config == "mtp,adb").then_some("adb")
 }
 
+/// How many times a resting configuration is asked for before the
+/// fallback takes its place. File transfer beside adb is asked for
+/// twice: it needs adbd stopped and started again through "none", and
+/// adbd saying its descriptors are ready is the one step another
+/// program's timing decides, so a single timeout while the phone is
+/// busy bringing its services up must not leave the computer with adb
+/// alone and no file transfer for the rest of the start — nothing asks
+/// again until a switch is turned.
+fn attempts(config: &str) -> u32 {
+    if config == "mtp,adb" { 2 } else { 1 }
+}
+
 /// Put the port at rest, as [`resting`] says. Where file transfer beside
-/// adb does not come up, adb alone is put in its place and the failure is
-/// told in the log; the resting word still says mtp,adb, so the next time
-/// the port comes to rest file transfer is tried again. Only where the
-/// fallback fails too is the failure the caller's.
+/// adb does not come up, it is asked for once more, and only then is adb
+/// alone put in its place and the failure told in the log; the resting
+/// word still says mtp,adb, so the next time the port comes to rest file
+/// transfer is tried again. Only where the fallback fails too is the
+/// failure the caller's.
 pub fn come_to_rest(timeout: Duration) -> Result<()> {
     let config = resting();
-    match switch(config, timeout) {
-        Ok(()) => Ok(()),
-        Err(e) => match fallback(config) {
-            Some(alone) => {
+    let mut failure = None;
+    for attempt in 1..=attempts(config) {
+        match switch(config, timeout) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
                 let _ = kmsg(&format!(
-                    "the port did not take {config}: {e:#}; offering {alone} alone"
+                    "the port did not take {config} (attempt {attempt} of {}): {e:#}",
+                    attempts(config)
                 ));
-                switch(alone, timeout)
+                failure = Some(e);
             }
-            None => Err(e),
-        },
+        }
+    }
+    let e = failure.expect("a resting configuration is asked for at least once");
+    match fallback(config) {
+        Some(alone) => {
+            let _ = kmsg(&format!(
+                "the port did not take {config}: {e:#}; offering {alone} alone"
+            ));
+            switch(alone, timeout)
+        }
+        None => Err(e),
     }
 }
 
@@ -172,6 +256,14 @@ mod tests {
         assert_eq!(fallback("adb"), None);
         assert_eq!(fallback("mtp"), None, "adb off stays off");
         assert_eq!(fallback("none"), None);
+    }
+
+    #[test]
+    fn file_transfer_beside_adb_is_asked_for_twice_before_the_fallback() {
+        assert_eq!(attempts("mtp,adb"), 2);
+        assert_eq!(attempts("adb"), 1);
+        assert_eq!(attempts("mtp"), 1);
+        assert_eq!(attempts("none"), 1);
     }
 
     #[test]

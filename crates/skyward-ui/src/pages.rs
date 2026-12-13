@@ -9096,8 +9096,17 @@ pub fn logs(cx: &Ctx) -> Frame {
     );
     out.extend(hits(&places.rows, &[Action::LogsTo(0), Action::LogsTo(1)]));
     let y = widgets::footnote(&mut c, t, f, places.bottom, l.pick(texts::logs::NOTE));
-    let export = widgets::button(&mut c, t, f, y + t.m.dp(24.0), l.pick(texts::logs::EXPORT));
-    out.push(Hit { rect: export, action: Action::ExportLogs });
+    // While an export runs on the runtime's own thread, its place says
+    // how far it has come and offers no second one; the rest of the
+    // page, and every other page, stays live.
+    let (label, offered) = match s.logs_exporting {
+        Some((done, total)) => (texts::logs::exporting(l, done, total), false),
+        None => (l.pick(texts::logs::EXPORT).to_string(), true),
+    };
+    let export = widgets::button(&mut c, t, f, y + t.m.dp(24.0), &label);
+    if offered {
+        out.push(Hit { rect: export, action: Action::ExportLogs });
+    }
     Frame::new(t, fit(c, t, export.y + export.h), out, l.pick(texts::page::LOGS), top)
 }
 

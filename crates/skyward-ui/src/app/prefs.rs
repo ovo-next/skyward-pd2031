@@ -730,6 +730,26 @@ impl App {
         }
     }
 
+    /// How far the export of the logs under way has come, as the
+    /// runtime's thread doing it tells: `done` of `total` steps. The
+    /// pages stay live while it runs; the logs page shows the count
+    /// where its export button stands.
+    pub fn logs_export_progress(&mut self, done: usize, total: usize) {
+        if self.state.logs_exporting != Some((done, total)) {
+            self.state.logs_exporting = Some((done, total));
+            self.refresh();
+        }
+    }
+
+    /// The export of the logs has ended, however it went: the page
+    /// offers to export again. What came of it is the runtime's to
+    /// report over the pages.
+    pub fn logs_export_ended(&mut self) {
+        if self.state.logs_exporting.take().is_some() {
+            self.refresh();
+        }
+    }
+
     /// The installed system is set to the time zone the tz database names
     /// `name`: the clock keeps it while the system's zone is followed.
     pub fn set_system_zone(&mut self, name: &str) -> Result<()> {
@@ -1073,6 +1093,7 @@ mod tests {
         let mut app = App::new(Screen::Logs, W, H, PPD);
         let both = Effect::ExportLogs { logs: vec![Log::Recovery, Log::Kernel], storage: false };
         assert_eq!(tap(&mut app, &f, &i, Action::ExportLogs), vec![both], "both, to the temporary folder, at first");
+        app.logs_export_ended();
         tap(&mut app, &f, &i, Action::LogPart(0));
         tap(&mut app, &f, &i, Action::LogsTo(1));
         assert!(
@@ -1083,10 +1104,45 @@ mod tests {
         assert_eq!(app.deadline(1000), Some(TOAST_MS), "and says so");
         app.data_waiting(None);
         assert_eq!(tap(&mut app, &f, &i, Action::ExportLogs), vec![Effect::ExportLogs { logs: vec![Log::Kernel], storage: true }]);
+        app.logs_export_ended();
         tap(&mut app, &f, &i, Action::LogPart(1));
         assert!(
             tap(&mut app, &f, &i, Action::ExportLogs).is_empty(),
             "nothing ticked, nothing saved"
+        );
+    }
+
+    #[test]
+    fn an_export_under_way_shows_its_steps_and_starts_no_second_one() {
+        let (f, i) = (fonts(), info());
+        let mut app = App::new(Screen::Logs, W, H, PPD);
+        assert_eq!(app.state.logs_exporting, None, "none under way at first");
+        let both = Effect::ExportLogs { logs: vec![Log::Recovery, Log::Kernel], storage: false };
+        assert_eq!(tap(&mut app, &f, &i, Action::ExportLogs), vec![both]);
+        assert_eq!(
+            app.state.logs_exporting,
+            Some((0, 3)),
+            "said at once: the phone's details and the two logs"
+        );
+        assert!(
+            !app.frame(&f, &i).hits.iter().any(|h| h.action == Action::ExportLogs),
+            "and the page offers no second export while it runs"
+        );
+        app.logs_export_progress(2, 3);
+        assert_eq!(app.state.logs_exporting, Some((2, 3)), "the steps told show");
+        // The rest of the page stays live meanwhile.
+        tap(&mut app, &f, &i, Action::LogPart(0));
+        assert!(!app.state.logs[0], "a log can still be unticked");
+        app.logs_export_ended();
+        assert_eq!(app.state.logs_exporting, None, "ended, however it went");
+        assert!(
+            app.frame(&f, &i).hits.iter().any(|h| h.action == Action::ExportLogs),
+            "and the page offers to export again"
+        );
+        assert_eq!(
+            tap(&mut app, &f, &i, Action::ExportLogs),
+            vec![Effect::ExportLogs { logs: vec![Log::Kernel], storage: false }],
+            "which starts the next one"
         );
     }
 
@@ -1105,11 +1161,13 @@ mod tests {
         assert_eq!(offered(&mut app), [Action::LogPart(0), Action::LogPart(1), Action::LogPart(3)], "the kernel kept records");
         let all_there = Effect::ExportLogs { logs: vec![Log::Recovery, Log::Kernel, Log::LastStart], storage: false };
         assert_eq!(tap(&mut app, &f, &i, Action::ExportLogs), vec![all_there], "a log the phone has not is not exported, though ticked");
+        app.logs_export_ended();
         app.set_log_sources(LogSources { system: true, kept: 3 });
         tap(&mut app, &f, &i, Action::LogPart(0));
         tap(&mut app, &f, &i, Action::LogPart(1));
         tap(&mut app, &f, &i, Action::LogPart(3));
         assert_eq!(tap(&mut app, &f, &i, Action::ExportLogs), vec![Effect::ExportLogs { logs: vec![Log::System], storage: false }]);
+        app.logs_export_ended();
         app.set_log_sources(LogSources::default());
         assert!(tap(&mut app, &f, &i, Action::ExportLogs).is_empty(), "nothing ticked of what there is, nothing saved");
     }

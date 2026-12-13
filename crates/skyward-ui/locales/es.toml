@@ -569,6 +569,7 @@ temporary_note = "/skyward/run/logs, que adb pull copia a una computadora"
 folder = "Carpeta Skyward/logs"
 note = "Cada exportación va a una carpeta con el nombre del momento en que se hizo, junto con device.txt, que indica el modelo, la versión del sistema y cómo arrancó el teléfono. Al reiniciar, la carpeta temporal se vacía."
 export = "Exportar"
+exporting = "Exportando… {done}/{total}"
 
 [screenshot]
 saved = "Captura de pantalla guardada en la galería"

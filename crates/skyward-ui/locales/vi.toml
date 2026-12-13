@@ -564,6 +564,7 @@ temporary_note = "/skyward/run/logs, dùng adb pull để chép sang máy tính"
 folder = "Thư mục Skyward/logs"
 note = "Mỗi lần xuất nằm trong một thư mục đặt tên theo thời điểm xuất, kèm tệp device.txt ghi kiểu máy, phiên bản hệ thống và trạng thái khởi động. Khởi động lại sẽ làm trống thư mục tạm."
 export = "Xuất"
+exporting = "Đang xuất… {done}/{total}"
 
 [screenshot]
 saved = "Đã lưu ảnh chụp màn hình vào thư viện"

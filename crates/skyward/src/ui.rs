@@ -62,6 +62,20 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// program behind the new one has to start and get ready first.
 const USB_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How many times file transfer is started again after its service
+/// ends, or does not start, before its switch is turned off and says
+/// why. One ending must not turn the switch off by itself: the switch
+/// is kept between starts, so a service that died once — on PD2031 a
+/// transfer the gadget refused, 2026-12-13 — left file transfer off
+/// at every start after, with the computer finding adb alone and
+/// nothing in the log to say the switch, not the port, was why.
+const TRANSFER_RESTARTS: u8 = 3;
+/// How long after an ending file transfer is started again.
+const TRANSFER_RETRY: Duration = Duration::from_secs(2);
+/// A service that has run this long has settled; a later ending is a
+/// new fault, with restarts of its own.
+const TRANSFER_SETTLED: Duration = Duration::from_secs(60);
+
 /// How long the page shows that the work the system asked for is done
 /// before the phone starts the system or powers off.
 const LEAVE_AFTER_MS: u64 = 1500;
@@ -275,6 +289,7 @@ struct Transfer {
     service: skyward_mtp::Service,
     offered: bool,
     zone: TimeZone,
+    started: Instant,
 }
 
 impl Transfer {
@@ -298,6 +313,7 @@ impl Transfer {
             service,
             offered: false,
             zone: zone.clone(),
+            started: Instant::now(),
         })
     }
 
@@ -661,7 +677,18 @@ fn logcat() -> Result<Vec<u8>> {
 /// logged; and the records the kernel kept across the last restart. With
 /// them goes `device`, what is known of the phone. Each file is owned as a
 /// copy into the folder would be. Gives the folder.
-fn export_logs(logs: &[Log], device: &str, into: &Path, zone: &TimeZone) -> Result<PathBuf> {
+///
+/// This is slow work — logcat waits on logd, and every file is synced to
+/// storage before the next — so it runs on the export thread, never the
+/// pages'; `progress` is told each step done of the steps there are, the
+/// phone's details and then each log, as it goes.
+fn export_logs(logs: &[Log], device: &str, into: &Path, zone: &TimeZone, progress: &mut dyn FnMut(usize, usize)) -> Result<PathBuf> {
+    let total = logs.len() + 1;
+    let mut done = 0;
+    let mut step = |progress: &mut dyn FnMut(usize, usize)| {
+        done += 1;
+        progress(done, total);
+    };
     let there = into
         .ancestors()
         .find(|p| p.exists())
@@ -678,6 +705,7 @@ fn export_logs(logs: &[Log], device: &str, into: &Path, zone: &TimeZone) -> Resu
             .with_context(|| format!("write {}", path.display()))
     };
     save(Path::new("device.txt"), device.as_bytes())?;
+    step(progress);
     for log in logs {
         match log {
             Log::Recovery => {
@@ -716,8 +744,30 @@ fn export_logs(logs: &[Log], device: &str, into: &Path, zone: &TimeZone) -> Resu
                 }
             }
         }
+        step(progress);
     }
     Ok(folder)
+}
+
+/// What the thread exporting the logs tells the pages: how far it has
+/// come, and how it ended — the folder made, or why none was.
+enum LogExportEvent {
+    Progress(usize, usize),
+    Ended(Result<PathBuf, String>),
+}
+
+/// Start `work`, an export of the logs, on a thread of its own, so the
+/// pages neither wait on logcat nor on each file's sync to storage.
+/// What it tells comes back as events for the loop to take.
+fn start_log_export(work: impl FnOnce(&mut dyn FnMut(usize, usize)) -> Result<PathBuf> + Send + 'static) -> Result<skyward_sys::worker::Worker<LogExportEvent>> {
+    skyward_sys::worker::Worker::start("logs", move |tell| {
+        let told = tell.clone();
+        let mut progress = move |done, total| {
+            told.tell(LogExportEvent::Progress(done, total));
+        };
+        let ended = work(&mut progress).map_err(|e| format!("{e:#}"));
+        tell.tell(LogExportEvent::Ended(ended));
+    })
 }
 
 /// Save `frame`, what the panel shows, as a picture named for when it was
@@ -1900,6 +1950,10 @@ struct Pages<'a> {
     /// storage while that is open; one that does not start says why on
     /// screen, and the recovery carries on.
     transfer: Option<Transfer>,
+    /// Restarts of file transfer since it last settled, and when the
+    /// next is due while its switch is on and no service runs.
+    transfer_restarts: u8,
+    transfer_retry_at: Option<Instant>,
     /// A sideload has the port, which goes back to rest once it ends.
     sideloading: bool,
     misc: PathBuf,
@@ -1948,6 +2002,8 @@ struct Pages<'a> {
     relabeler: Option<filework::Worker>,
     /// Backing up or restoring under way.
     backuper: Option<backup::Worker>,
+    /// Exporting the logs under way, on its own thread.
+    log_exporter: Option<skyward_sys::worker::Worker<LogExportEvent>>,
     /// An update's merge followed: one the recovery found under way, which
     /// the kernel took up again as the snapshots were mapped, or one started
     /// on the update page.
@@ -2214,16 +2270,24 @@ impl<'a> Pages<'a> {
         let fastboot = first == Screen::Fastboot;
         let port_at = Instant::now();
         let mut transfer: Option<Transfer> = None;
+        let mut transfer_restarts = 0;
+        let mut transfer_retry_at = None;
         if app.state.file_transfer {
             match Transfer::start(cfg, &info, app.state.zone()) {
                 Ok(t) => transfer = Some(t),
                 Err(e) => {
-                    skyward_sys::kmsg(&format!("file transfer did not start: {e:#}"))?;
-                    app.file_transfer_failed(
-                        false,
+                    // The switch stays on and the start is tried again
+                    // once the pages run: turning it off here would
+                    // keep it off at every start after.
+                    skyward_sys::kmsg(&format!(
+                        "file transfer did not start: {e:#}; its switch stays on and it is tried again"
+                    ))?;
+                    app.report(
                         &skyward_ui::fmt::transfer_failed(app.state.lang, &format!("{e:#}")),
                         monotonic_ms(),
                     );
+                    transfer_restarts = 1;
+                    transfer_retry_at = Some(Instant::now() + TRANSFER_RETRY);
                 }
             }
         }
@@ -2346,6 +2410,8 @@ impl<'a> Pages<'a> {
             fastboot_since,
             fastboot_seen,
             transfer,
+            transfer_restarts,
+            transfer_retry_at,
             sideloading: false,
             misc: bcb::misc(),
             kept: request.work.lasts(),
@@ -2371,6 +2437,7 @@ impl<'a> Pages<'a> {
             worker: None,
             relabeler: None,
             backuper: None,
+            log_exporter: None,
             merger: None,
             systems_worker,
             switch_asked: false,
@@ -2697,6 +2764,7 @@ impl<'a> Pages<'a> {
         self.relabel_told(now);
         self.parts_told(now)?;
         self.backup_told(now);
+        self.logs_told(now);
         self.merge_told(now)?;
         self.systems_told(now)?;
         self.wlan_told(now)?;
@@ -3053,6 +3121,9 @@ impl<'a> Pages<'a> {
         if let Some(b) = &self.backuper {
             fds.push(b.fd());
         }
+        if let Some(l) = &self.log_exporter {
+            fds.push(l.fd());
+        }
         if let Some(m) = &self.merger {
             fds.push(m.fd());
         }
@@ -3105,6 +3176,7 @@ impl<'a> Pages<'a> {
             || self.worker.is_some()
             || self.relabeler.is_some()
             || self.backuper.is_some()
+            || self.log_exporter.is_some()
             || self.merger.is_some()
             || self.decryptor.is_some()
             || self.part_worker.is_some()
@@ -3520,6 +3592,36 @@ impl Pages<'_> {
         }
         if backed {
             self.backuper = None;
+        }
+    }
+
+    /// What exporting the logs told: the page follows its steps, and
+    /// its end is reported over the pages, wherever they have gone
+    /// meanwhile. Logs that cannot be saved are that report's to say;
+    /// the recovery carries on.
+    fn logs_told(&mut self, now: u64) {
+        let told = self.log_exporter.as_ref().map(skyward_sys::worker::Worker::events).unwrap_or_default();
+        let mut ended = false;
+        for ev in told {
+            match ev {
+                LogExportEvent::Progress(done, total) => self.app.logs_export_progress(done, total),
+                LogExportEvent::Ended(outcome) => {
+                    self.app.logs_export_ended();
+                    let lang = self.app.state.lang;
+                    let said = match &outcome {
+                        Ok(folder) => skyward_ui::fmt::exported(lang, &folder.display().to_string()),
+                        Err(why) => skyward_ui::fmt::export_failed(lang, why),
+                    };
+                    let _ = skyward_sys::kmsg(&format!("logs export: {said}"));
+                    self.app.report(&said, now);
+                    ended = true;
+                }
+            }
+        }
+        if ended {
+            // The thread has told its end and is finishing; letting it
+            // go waits only for that.
+            self.log_exporter = None;
         }
     }
 
@@ -3998,10 +4100,77 @@ impl Pages<'_> {
         Ok(())
     }
 
+    /// File transfer's service ended, or would not start: it is started
+    /// again a few times with its switch left on, and only where every
+    /// restart fails is the switch turned off, which the page says.
+    fn transfer_failed(&mut self, now: u64, why: &anyhow::Error) -> Result<()> {
+        if self.transfer_restarts < TRANSFER_RESTARTS {
+            self.transfer_restarts += 1;
+            self.transfer_retry_at = Some(Instant::now() + TRANSFER_RETRY);
+            skyward_sys::kmsg(&format!(
+                "file transfer is started again ({} of {TRANSFER_RESTARTS}); its switch stays on",
+                self.transfer_restarts
+            ))?;
+            self.app.report(
+                &skyward_ui::fmt::transfer_stopped(self.app.state.lang, &format!("{why:#}")),
+                now,
+            );
+        } else {
+            self.transfer_restarts = 0;
+            self.transfer_retry_at = None;
+            skyward_sys::kmsg("file transfer would not stay up; its switch is turned off")?;
+            self.app.file_transfer_failed(
+                false,
+                &skyward_ui::fmt::transfer_stopped(self.app.state.lang, &format!("{why:#}")),
+                now,
+            );
+        }
+        Ok(())
+    }
+
     /// Internal storage goes to the computer while it is open, and no
     /// erasing or installing could take it away. File transfer that does
-    /// not follow, or whose service ended, stops, and the page says why.
+    /// not follow, or whose service ended, is started again with its
+    /// switch left on; only restarts that keep failing turn it off.
     fn offer_storage(&mut self, now: u64) -> Result<()> {
+        if self
+            .transfer
+            .as_ref()
+            .is_some_and(|t| t.started.elapsed() >= TRANSFER_SETTLED)
+        {
+            self.transfer_restarts = 0;
+        }
+        // A restart come due, while the port rests: a port fastboot, a
+        // sideload or an install has takes file transfer when it comes
+        // back to rest.
+        if self.transfer.is_none()
+            && self.app.state.file_transfer
+            && !self.fastboot
+            && !self.sideloading
+            && self.installer.is_none()
+            && self.eraser.is_none()
+            && self
+                .transfer_retry_at
+                .is_some_and(|at| Instant::now() >= at)
+        {
+            self.transfer_retry_at = None;
+            match Transfer::start(self.cfg, &self.info, self.app.state.zone()) {
+                Ok(t) => {
+                    self.transfer = Some(t);
+                    skyward_sys::kmsg("file transfer has started again")?;
+                    if let Err(e) = skyward_sys::usb::come_to_rest(USB_TIMEOUT) {
+                        skyward_sys::kmsg(&format!(
+                            "the port did not take file transfer: {e:#}"
+                        ))?;
+                        self.app.report(&format!("{e:#}"), now);
+                    }
+                }
+                Err(e) => {
+                    skyward_sys::kmsg(&format!("file transfer did not start again: {e:#}"))?;
+                    self.transfer_failed(now, &e)?;
+                }
+            }
+        }
         let kept = match &mut self.transfer {
             Some(t) if !t.service.running() => Err(anyhow!("the file transfer service ended")),
             Some(t) => {
@@ -4030,11 +4199,7 @@ impl Pages<'_> {
                 Ok(()) => e,
             };
             skyward_sys::kmsg(&format!("file transfer stops: {why:#}"))?;
-            self.app.file_transfer_failed(
-                false,
-                &skyward_ui::fmt::transfer_stopped(self.app.state.lang, &format!("{why:#}")),
-                now,
-            );
+            self.transfer_failed(now, &why)?;
         }
         Ok(())
     }
@@ -5013,26 +5178,28 @@ impl Pages<'_> {
                 .as_ref()
                 .context("Skyward is not being updated")?
                 .stop(),
-            // Logs that cannot be saved are the page's to report;
-            // the recovery carries on.
+            // The export itself — reading the logs, waiting on logcat,
+            // syncing each file to storage — runs on its own thread, so
+            // the pages stay live however long it takes; its steps and
+            // its end come back as events. Logs that cannot be saved
+            // are the report of that end to say; the recovery carries on.
             Effect::ExportLogs { logs, storage } => {
                 let into = match storage {
                     true => Path::new(skyward_crypto::data::SDCARD).join(STORAGE_LOGS),
                     false => PathBuf::from(TMP_LOGS),
                 };
-                let device = self.info.report(&skyward_info::reported_props());
-                match export_logs(&logs, &device, &into, self.app.state.zone()) {
-                    Ok(folder) => self.app.report(
-                        &skyward_ui::fmt::exported(
-                            self.app.state.lang,
-                            &folder.display().to_string(),
-                        ),
-                        now,
-                    ),
-                    Err(e) => self.app.report(
-                        &skyward_ui::fmt::export_failed(self.app.state.lang, &format!("{e:#}")),
-                        now,
-                    ),
+                let info = self.info.clone();
+                let zone = self.app.state.zone().clone();
+                let started = start_log_export(move |progress| {
+                    let device = info.report(&skyward_info::reported_props());
+                    export_logs(&logs, &device, &into, &zone, progress)
+                });
+                match started {
+                    Ok(exporter) => self.log_exporter = Some(exporter),
+                    Err(e) => {
+                        self.app.logs_export_ended();
+                        self.app.report(&skyward_ui::fmt::export_failed(self.app.state.lang, &format!("{e:#}")), now);
+                    }
                 }
             }
             // Logs that cannot be looked for are not offered, and the
@@ -5685,21 +5852,38 @@ impl Pages<'_> {
                     }
                 }
                 Err(e) => {
-                    skyward_sys::kmsg(&format!("file transfer did not start: {e:#}"))?;
-                    self.app.file_transfer_failed(
-                        false,
+                    skyward_sys::kmsg(&format!(
+                        "file transfer did not start: {e:#}; its switch stays on and it is tried again"
+                    ))?;
+                    self.app.report(
                         &skyward_ui::fmt::transfer_failed(self.app.state.lang, &format!("{e:#}")),
                         now,
                     );
+                    self.transfer_failed(now, &e)?;
                 }
             },
             (false, Some(t)) => {
+                self.transfer_restarts = 0;
+                self.transfer_retry_at = None;
                 if let Err(e) = t.stop(rests) {
                     skyward_sys::kmsg(&format!("file transfer did not stop cleanly: {e:#}"))?;
                     self.app.report(
                         &skyward_ui::fmt::transfer_left_on(self.app.state.lang, &format!("{e:#}")),
                         now,
                     );
+                }
+            }
+            // Turned off while a restart was owed: no service runs, and
+            // none is started again.
+            (false, None) => {
+                self.transfer_restarts = 0;
+                self.transfer_retry_at = None;
+                skyward_sys::usb::set_mtp(false);
+                if rests && let Err(e) = skyward_sys::usb::come_to_rest(USB_TIMEOUT) {
+                    skyward_sys::kmsg(&format!(
+                        "the port did not leave file transfer: {e:#}"
+                    ))?;
+                    self.app.report(&format!("{e:#}"), now);
                 }
             }
             (on, t) => unreachable!(
@@ -5793,7 +5977,9 @@ mod tests {
             "and nothing that tells this phone from another"
         );
 
-        let all = export_logs(&LOGS, &device, &into.join("all"), &TimeZone::UTC).unwrap();
+        let mut steps = Vec::new();
+        let all = export_logs(&LOGS, &device, &into.join("all"), &TimeZone::UTC, &mut |done, total| steps.push((done, total))).unwrap();
+        assert_eq!(steps, [(1, 5), (2, 5), (3, 5), (4, 5), (5, 5)], "each step is told: the phone's details, then each log");
         assert_eq!(fs::read_to_string(all.join("device.txt")).unwrap(), device);
         assert!(!fs::read(all.join("recovery.log")).unwrap().is_empty());
         assert!(!fs::read(all.join("kernel.log")).unwrap().is_empty());
@@ -5811,12 +5997,52 @@ mod tests {
             kept => assert_eq!(names_in(&all.join(KEPT_RECORDS)).len(), kept),
         }
 
-        let one = export_logs(&[Log::Kernel], &device, &into.join("one"), &TimeZone::UTC).unwrap();
+        let one = export_logs(&[Log::Kernel], &device, &into.join("one"), &TimeZone::UTC, &mut |_, _| {}).unwrap();
         assert_eq!(
             names_in(&one),
             ["device.txt", "kernel.log"],
             "only what is chosen, with the phone's details"
         );
         fs::remove_dir_all(&into).unwrap();
+    }
+
+    #[test]
+    fn an_export_runs_off_the_pages_thread_and_tells_its_steps_and_end() {
+        use std::sync::mpsc;
+        let (go, gone) = mpsc::channel::<()>();
+        let exporter = start_log_export(move |progress| {
+            progress(1, 2);
+            // Held here, as logcat or a sync to storage holds an export:
+            // starting it must already have given the pages back.
+            gone.recv().unwrap();
+            progress(2, 2);
+            Ok(PathBuf::from("/skyward/run/logs/test"))
+        }).unwrap();
+        let mut told = Vec::new();
+        // The first step arrives while the work is still held.
+        for _ in 0..1000 {
+            told.extend(exporter.events());
+            if !told.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(matches!(told.as_slice(), [LogExportEvent::Progress(1, 2)]), "its first step, and no end yet");
+        go.send(()).unwrap();
+        for _ in 0..1000 {
+            told.extend(exporter.events());
+            if matches!(told.last(), Some(LogExportEvent::Ended(_))) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            matches!(
+                told.as_slice(),
+                [LogExportEvent::Progress(1, 2), LogExportEvent::Progress(2, 2), LogExportEvent::Ended(Ok(folder))]
+                    if folder == Path::new("/skyward/run/logs/test")
+            ),
+            "every step in order, then the folder made"
+        );
     }
 }
