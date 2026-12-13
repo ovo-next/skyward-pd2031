@@ -101,15 +101,21 @@ pub fn switch(config: &str, timeout: Duration) -> Result<()> {
     }
 }
 
-/// Hand the port to fastbootd, with a second chance for a daemon that
+/// Hand the port to fastbootd, with second chances for a daemon that
 /// does not come up first time. The transplanted OrangeFox fastbootd
-/// on PD2031 left sys.usb.state at "none" (2026-12-13): binding waits
-/// on sys.usb.ffs.ready, which only fastbootd sets after writing its
-/// functionfs descriptors, so a daemon that dies or stalls before
-/// that (HAL lookup, library load) leaves the gadget unbound with
-/// nothing in the log. On failure: snapshot, restart the daemon once,
-/// wait for ffs.ready, and if the descriptors are ready but init has
-/// not bound the gadget, bind it directly the way init's rule would.
+/// on PD2031 left sys.usb.state at "none" (2026-12-13, media18-20):
+/// the daemon was crash-looping at load (init.svc.fastbootd=restarting
+/// in ovo's log) because its A12 libbase/protobuf symbols are absent
+/// from the A10 ramdisk libs — fixed by shipping those two libs in
+/// fox-fbd. Binding also waits on sys.usb.ffs.ready in init's rule,
+/// and OrangeFox's own v24-v28 notes prove that gate can deadlock on
+/// this phone: after config=none unbinds the gadget, fastbootd's ep0
+/// open may wait for the gadget to be re-bound before it can write
+/// descriptors and set ffs.ready, so waiting for ffs.ready before
+/// binding waits forever. On failure therefore: snapshot plus the
+/// daemon's own log lines, bind the gadget directly WITHOUT waiting
+/// for ffs.ready, and only then restart the daemon once and bind
+/// again.
 pub fn switch_fastboot(timeout: Duration) -> Result<()> {
     match switch("fastboot", timeout) {
         Ok(()) => Ok(()),
@@ -118,47 +124,96 @@ pub fn switch_fastboot(timeout: Duration) -> Result<()> {
                 "usb: fastboot first attempt failed: {first:#}: {}",
                 snapshot()
             ));
+            log_fastbootd_lines();
+            if bind_and_wait(timeout, "direct bind") {
+                return Ok(());
+            }
             let _ = set_prop("ctl.restart", "fastbootd");
-            let start = Instant::now();
-            while start.elapsed() < timeout {
-                if prop("sys.usb.state").as_deref() == Some("fastboot") {
-                    keep_controller_awake();
-                    let _ = kmsg(&format!(
-                        "usb: fastboot up after daemon restart: {}",
-                        snapshot()
-                    ));
-                    return Ok(());
-                }
-                if prop("sys.usb.ffs.ready").as_deref() == Some("1") {
-                    match bind_fastboot_gadget() {
-                        Ok(()) => {
-                            keep_controller_awake();
-                            let _ = kmsg(&format!(
-                                "usb: fastboot gadget bound directly: {}",
-                                snapshot()
-                            ));
-                            return Ok(());
-                        }
-                        Err(e) => {
-                            let _ = kmsg(&format!("usb: direct fastboot bind failed: {e:#}"));
-                            break;
-                        }
-                    }
-                }
-                thread::sleep(Duration::from_millis(100));
+            if bind_and_wait(timeout, "direct bind after daemon restart") {
+                return Ok(());
             }
             let _ = kmsg(&format!(
                 "usb: fastboot still not up after restart: {}",
                 snapshot()
             ));
+            log_fastbootd_lines();
             Err(first)
         }
     }
 }
 
+/// Bind the gadget directly, then wait for the port to read as
+/// fastboot. The UDC write runs on its own thread: on this phone it
+/// can hang in the kernel (OrangeFox v28), and a hung write must not
+/// take the pages' thread with it.
+fn bind_and_wait(timeout: Duration, how: &str) -> bool {
+    let (done, wait) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let _ = done.send(bind_fastboot_gadget().map_err(|e| format!("{e:#}")));
+    });
+    match wait.recv_timeout(Duration::from_secs(3)) {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            let _ = kmsg(&format!("usb: {how} failed: {e}: {}", snapshot()));
+        }
+        Err(_) => {
+            let _ = kmsg(&format!(
+                "usb: {how} still writing the UDC after 3 s: {}",
+                snapshot()
+            ));
+        }
+    }
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if prop("sys.usb.state").as_deref() == Some("fastboot")
+            && std::fs::read_to_string("/config/usb_gadget/g1/UDC")
+                .is_ok_and(|udc| !udc.trim().is_empty())
+        {
+            keep_controller_awake();
+            let _ = kmsg(&format!("usb: fastboot up by {how}: {}", snapshot()));
+            return true;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+/// The daemon's own words from logd, for a fastbootd that dies before
+/// it can say anything on the port: linker fatals and HAL failures
+/// land there, not in the recovery log (media20's log had neither).
+fn log_fastbootd_lines() {
+    let out = std::process::Command::new("/system/bin/logcat")
+        .args(["-d", "-b", "main,system,crash", "-t", "300"])
+        .output();
+    match out {
+        Ok(out) => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut told = 0;
+            for line in text.lines().rev() {
+                let lower = line.to_ascii_lowercase();
+                if lower.contains("fastboot") || lower.contains("linker") || lower.contains("cannot locate") {
+                    let _ = kmsg(&format!("usb: logd: {}", line.trim()));
+                    told += 1;
+                    if told >= 8 {
+                        break;
+                    }
+                }
+            }
+            if told == 0 {
+                let _ = kmsg("usb: logd holds no fastbootd or linker line");
+            }
+        }
+        Err(e) => {
+            let _ = kmsg(&format!("usb: logcat not run: {e}"));
+        }
+    }
+}
+
 /// Bind the fastboot function to the gadget and the controller, as
-/// init's `sys.usb.config=fastboot && ffs.ready=1` rule does. Only
-/// called once ffs.ready says the descriptors are written.
+/// init's `sys.usb.config=fastboot && ffs.ready=1` rule does, but
+/// without the ffs.ready gate (see switch_fastboot). Both function
+/// places are cleared first: a leftover f2 (mtp/adb) makes the UDC
+/// write fail validation (OrangeFox v27).
 fn bind_fastboot_gadget() -> Result<()> {
     let gadget = "/config/usb_gadget/g1";
     let _ = std::fs::write(format!("{gadget}/idProduct"), "0x4EE0");
@@ -166,9 +221,13 @@ fn bind_fastboot_gadget() -> Result<()> {
         format!("{gadget}/configs/b.1/strings/0x409/configuration"),
         "fastboot",
     );
-    let link = format!("{gadget}/configs/b.1/f1");
-    let _ = std::fs::remove_file(&link);
-    std::os::unix::fs::symlink(format!("{gadget}/functions/ffs.fastboot"), &link)?;
+    for place in ["f1", "f2"] {
+        let _ = std::fs::remove_file(format!("{gadget}/configs/b.1/{place}"));
+    }
+    std::os::unix::fs::symlink(
+        format!("{gadget}/functions/ffs.fastboot"),
+        format!("{gadget}/configs/b.1/f1"),
+    )?;
     let controller = prop("sys.usb.controller")
         .ok_or_else(|| anyhow::anyhow!("no sys.usb.controller"))?;
     std::fs::write(format!("{gadget}/UDC"), &controller)?;
