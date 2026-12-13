@@ -1145,7 +1145,7 @@ mod tests {
         assert_eq!(parts[4].1, 3, "the block mode sits inside the parameters");
         assert_eq!(
             parts[4].2,
-            0 * PARAM_BYTES as u64 + PARAM_BLOB,
+            PARAM_BLOB,
             "at its frame"
         );
         assert!(
@@ -1155,7 +1155,7 @@ mod tests {
         assert_eq!(parts[5].1, 3, "the padding sits inside the parameters too");
         assert_eq!(
             parts[5].2,
-            1 * PARAM_BYTES as u64 + PARAM_BLOB,
+            PARAM_BYTES as u64 + PARAM_BLOB,
             "at its frame"
         );
         assert!(

@@ -227,10 +227,10 @@ impl Ramdisk {
     /// a file in vivo's stock ramdisk, a link to ziptool in Xiaomi's — and
     /// the recovery binary is the command either way.
     pub fn take_over(&mut self, name: &str, target: &str) -> Result<()> {
-        if let Some(at) = self.entries.iter().position(|e| e.name == name) {
-            if self.entries[at].mode & S_IFMT != S_IFLNK {
-                self.entries.remove(at);
-            }
+        if let Some(at) = self.entries.iter().position(|e| e.name == name)
+            && self.entries[at].mode & S_IFMT != S_IFLNK
+        {
+            self.entries.remove(at);
         }
         self.link(name, target)
     }

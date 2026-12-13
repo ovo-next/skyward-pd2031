@@ -15,7 +15,7 @@ use std::ffi::CString;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
 #[cfg(not(unix))]
 use anyhow::{Context, Result, bail};
@@ -80,16 +80,6 @@ pub fn nlink(meta: &fs::Metadata) -> u64 {
 #[cfg(not(unix))]
 pub fn nlink(_: &fs::Metadata) -> u64 {
     1
-}
-
-/// The device number a special file stands for.
-#[cfg(unix)]
-pub fn rdev(meta: &fs::Metadata) -> u64 {
-    meta.rdev()
-}
-#[cfg(not(unix))]
-pub fn rdev(_: &fs::Metadata) -> u64 {
-    0
 }
 
 /// A new file with the private mode the recovery gives the files it makes.
@@ -178,35 +168,6 @@ pub fn set_times(path: &Path, meta: &fs::Metadata) -> Result<()> {
 #[cfg(not(unix))]
 pub fn set_times(_: &Path, _: &fs::Metadata) -> Result<()> {
     Ok(())
-}
-
-/// Whether an entry is a device node or a pipe, which a copy makes by call.
-#[cfg(unix)]
-pub fn is_special(kind: &fs::FileType) -> bool {
-    kind.is_block_device() || kind.is_char_device() || kind.is_fifo()
-}
-#[cfg(not(unix))]
-pub fn is_special(_: &fs::FileType) -> bool {
-    false
-}
-
-/// Make a device node or a pipe of the kind and device the entry had.
-#[cfg(unix)]
-pub fn make_node(path: &Path, mode: u32, rdev: u64) -> Result<()> {
-    let c = CString::new(path.as_os_str().as_bytes())
-        .with_context(|| format!("{} holds a NUL", path.display()))?;
-    if unsafe { libc::mknod(c.as_ptr(), mode as libc::mode_t, rdev as libc::dev_t) } != 0 {
-        return Err(std::io::Error::last_os_error())
-            .with_context(|| format!("make {}", path.display()));
-    }
-    Ok(())
-}
-#[cfg(not(unix))]
-pub fn make_node(path: &Path, _: u32, _: u64) -> Result<()> {
-    bail!(
-        "{} is a special file, which this computer cannot make",
-        path.display()
-    )
 }
 
 /// Make a link pointing where the original does. Windows needs to be told

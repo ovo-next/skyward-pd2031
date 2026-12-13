@@ -401,13 +401,6 @@ fn main() -> Result<()> {
             return render_tablet(&out, &cfg, &fonts, lang, panel);
         }
         Some("--charge") => return charge_shots(&out, &fonts, &light, &fuxi(&cfg), lang),
-        Some("--tablet") => {
-            let panel = match args.get(3).filter(|a| !a.starts_with("--")) {
-                Some(arg) => Panel::named(arg)?,
-                None => Panel::DEFAULT,
-            };
-            return render_tablet(&out, &cfg, &fonts, lang, panel);
-        }
         _ => {}
     }
 

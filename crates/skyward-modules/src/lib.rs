@@ -373,7 +373,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("dummy.ko"), []).unwrap();
-        let err = load(&[dir.clone()], &["dummy".to_string()]).unwrap_err();
+        let err = load(std::slice::from_ref(&dir), &["dummy".to_string()]).unwrap_err();
         assert!(format!("{err:#}").contains("after a retry"), "{err:#}");
         let _ = std::fs::remove_dir_all(&dir);
     }

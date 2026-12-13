@@ -471,10 +471,9 @@ fn firmware_requests(log: &str) -> Vec<String> {
                         .trim()
                         .to_string(),
                 )
-            } else if let Some(rest) = line.split_once("firmware: requesting ") {
-                Some(rest.1.trim().to_string())
             } else {
-                None
+                line.split_once("firmware: requesting ")
+                    .map(|rest| rest.1.trim().to_string())
             }
         })
         .filter(|name| !name.is_empty())

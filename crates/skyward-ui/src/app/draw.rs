@@ -669,7 +669,7 @@ impl App {
             row: self.row_press.map_or(0.0, |p| p.level(now)),
             pressing: self.pressing(),
         };
-        let slide_corners = if self.split_active() {
+        let _slide_corners = if self.split_active() {
             0.0
         } else {
             self.corners

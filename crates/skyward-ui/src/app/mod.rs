@@ -2519,7 +2519,7 @@ impl App {
             .filter(|_| self.display_on)
             .map(|(_, next)| next);
         let chord = self.chord.map(|(_, at)| at + CHORD_MS);
-        let sidebar = self
+        let _sidebar = self
             .split
             .as_ref()
             .filter(|_| self.split_active())

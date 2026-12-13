@@ -5,7 +5,7 @@ use crate::app::{
 use crate::lang::{Lang, Text};
 use crate::texts;
 use jiff::Timestamp;
-use jiff::civil::{DateTime, Weekday};
+use jiff::civil::DateTime;
 pub use jiff::tz::TimeZone;
 use skyward_info::{Battery, Charge, Cpu, PatchLevel, Storage};
 use skyward_install::ota::Trouble;

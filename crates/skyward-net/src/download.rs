@@ -269,6 +269,7 @@ pub fn fetch_sized(
 }
 
 /// [`fetch`], with the digest by `D` in hex.
+#[allow(clippy::too_many_arguments)]
 fn fetch_as<D: Digest>(
     agent: &ureq::Agent,
     url: &str,
@@ -345,7 +346,7 @@ fn fetch_as<D: Digest>(
         }
     }
     let mut hash = hash_of::<D>(&mut file, have, stop, progress)?;
-    let done_known = total.map_or(false, |total| have >= total);
+    let done_known = total.is_some_and(|total| have >= total);
     if !done_known {
         let mut asked = agent.get(url);
         if have > 0 {

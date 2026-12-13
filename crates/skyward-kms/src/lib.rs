@@ -330,7 +330,7 @@ pub fn send_shared_handshake(
     };
     let cmsg_len = unsafe {
         libc::CMSG_SPACE(
-            (fds.len() * std::mem::size_of::<std::os::unix::io::RawFd>()) as libc::c_uint,
+            std::mem::size_of_val(fds) as libc::c_uint,
         )
     } as usize;
     let mut cbuf = vec![0u8; cmsg_len];
@@ -350,7 +350,7 @@ pub fn send_shared_handshake(
         (*cmsg).cmsg_level = libc::SOL_SOCKET;
         (*cmsg).cmsg_type = libc::SCM_RIGHTS;
         (*cmsg).cmsg_len = libc::CMSG_LEN(
-            (fds.len() * std::mem::size_of::<std::os::unix::io::RawFd>()) as libc::c_uint,
+            std::mem::size_of_val(fds) as libc::c_uint,
         ) as usize;
         let data = libc::CMSG_DATA(cmsg) as *mut std::os::unix::io::RawFd;
         std::ptr::copy_nonoverlapping(fds.as_ptr(), data, fds.len());

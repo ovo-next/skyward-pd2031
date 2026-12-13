@@ -106,7 +106,9 @@ jobs:
             test -f "devices/$DEVICE.toml"
             echo "devices=$(jq -nc --arg device "$DEVICE" '[$device]')" >> "$GITHUB_OUTPUT"
           else
-            echo "devices=$(basename -s .toml devices/*.toml | jq -R . | jq -sc .)" >> "$GITHUB_OUTPUT"
+            # Devices without a [stock] build (pd2031: local dump only)
+            # cannot be packed in CI; skip them in the matrix.
+            echo "devices=$(grep -l '^\[stock\]' devices/*.toml | xargs -n1 basename -s .toml | jq -R . | jq -sc .)" >> "$GITHUB_OUTPUT"
           fi
 
   recovery:
@@ -156,10 +158,8 @@ jobs:
             --config "devices/$DEVICE.toml" --font resources/fonts/MiSansVF.ttf --mono resources/fonts/KirkMono-Regular.ttf \
             --mono-license resources/fonts/KirkMono-OFL.txt \
             --brand resources/fonts/LexendDeca-VariableFont_wght.ttf --brand-license resources/fonts/LexendDeca-OFL.txt \
-            --wallpaper resources/wallpapers/desk/starsky.png \
-            --wallpaper resources/wallpapers/desk/sunset.png \
+            --wallpaper resources/wallpapers/desk/bluearchive.png \
             --wallpaper resources/wallpapers/lock/night.png \
-            --wallpaper resources/wallpapers/lock/aether.png \
             --wallpaper resources/wallpapers/wallpaper.toml \
             --out "out/$name.img"
           echo "name=$name" >> "$GITHUB_OUTPUT"

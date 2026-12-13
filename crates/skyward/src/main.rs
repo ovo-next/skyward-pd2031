@@ -65,11 +65,13 @@ mod wipe;
 #[cfg(target_os = "android")]
 mod wlan;
 #[cfg(any(target_os = "android", test))]
+#[allow(dead_code)]
 mod wpe_test;
 // The browser session's protocol, layout and plumbing are
 // plain process and file work, tried on a computer; its
 // drawing and touch handling are the phone's.
 #[cfg(any(target_os = "android", test))]
+#[allow(dead_code)]
 mod wpe_browser;
 #[cfg(target_os = "android")]
 mod wpe_browser_ui;
@@ -285,7 +287,7 @@ fn main() -> Result<()> {
     // A panic aborts the whole recovery without a word (panic = "abort"),
     // so say where it happened first: the hook writes it to the kernel
     // log and the kept log file before the abort.
-    std::panic::set_hook(Box::new(|info| skyward_sys::panic_hook(info)));
+    std::panic::set_hook(Box::new(skyward_sys::panic_hook));
     // The system is exec'd by the watcher under its own name, with no
     // arguments. init never starts this binary directly: it starts the
     // watcher as `recovery`, and the watcher exec's this as `skyward`.

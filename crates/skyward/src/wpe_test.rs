@@ -1529,8 +1529,8 @@ fn prepare_egl_links(root: &Path, attempt: &FrameAttempt) -> Result<Option<PathB
         "vendor" => (
             "egl-real",
             [
-                ("libEGL.so", Path::new("out/libEGL-shim.so")),
                 ("libGLESv2.so", Path::new("/vendor/lib64/egl/libGLES_mali.so")),
+                ("libEGL.so", Path::new("out/libEGL-shim.so")),
             ],
         ),
         "vendor-system" => (
@@ -2042,6 +2042,7 @@ impl SnapshotFrame {
     /// resampled again. Only the viewport rectangle is
     /// written; chrome above and keyboard below are the
     /// caller's, drawn after.
+    #[allow(clippy::too_many_arguments)]
     pub fn blit_rgba_scaled(&self, dst: &mut [u8], dst_w: u32, dst_h: u32, dx: i32, dy: i32, view_w: u32, view_h: u32) {
         if self.w == 0 || self.h == 0 || view_w == 0 || view_h == 0 {
             return;
@@ -2103,7 +2104,7 @@ impl SnapshotFrame {
             for &(sx, run) in &runs {
                 let from = sx as usize * 4;
                 let px = [src[from], src[from + 1], src[from + 2], src[from + 3]];
-                for chunk in dst[at..at + run * 4].chunks_exact_mut(4) {
+                for chunk in dst[at..at + run * 4].as_chunks_mut::<4>().0 {
                     chunk.copy_from_slice(&px);
                 }
                 at += run * 4;
@@ -3423,7 +3424,7 @@ RESULT frames=12 first_buffer=WPEBufferSHM exit=0
     fn the_marker_names_the_archive() {
         let contents = marker_contents(MANIFEST.archive_sha256);
         assert!(marker_matches(&contents, MANIFEST.archive_sha256));
-        assert!(!marker_matches(&contents, &sha(0xaa)));
+        assert!(!marker_matches(&contents, sha(0xaa)));
         assert!(!marker_matches("", MANIFEST.archive_sha256));
     }
 
@@ -3465,13 +3466,13 @@ tmpfs /data/media tmpfs rw 0 0
         // Every attempt keeps round three attempt 1's library
         // path exactly: egl-real before the stub folder, the
         // stub folder before the real system libraries.
-        for at in 0..FRAME_ATTEMPTS.len() {
+        for (at, attempt) in FRAME_ATTEMPTS.iter().enumerate() {
             let env = env_of(at);
             assert_eq!(
                 env["LD_LIBRARY_PATH"],
                 "/data/wpe/lib:/data/wpe/egl-real:/data/wpe/out:/mnt/system/system/lib64:/mnt/system_ext/lib64:/product/lib64:/vendor/lib64/egl:/vendor/lib64:/system/lib64",
                 "{}",
-                FRAME_ATTEMPTS[at].name
+                attempt.name
             );
             assert_eq!(env["WPE_EGL_MODE"], "vendor");
         }

@@ -1809,6 +1809,7 @@ mod tests {
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn skd1(w: u32, h: u32, seq: u32, base: u32, x: u32, y: u32, rw: u32, rh: u32, rgba: &[u8]) -> Vec<u8> {
         let mut out = b"SKD1".to_vec();
         for v in [w, h, seq, base, x, y, rw, rh] {

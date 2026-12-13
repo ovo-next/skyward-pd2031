@@ -25,6 +25,7 @@ pub mod slots;
 pub mod sprite;
 pub mod surface;
 pub mod term;
+#[allow(dead_code)]
 pub(crate) mod texts;
 pub mod theme;
 pub mod widgets;

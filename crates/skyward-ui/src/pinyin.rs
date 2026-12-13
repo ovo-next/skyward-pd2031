@@ -95,10 +95,10 @@ pub fn first_syllable(buffer: &str) -> Option<(&'static str, usize)> {
 /// word's characters, so `keneng` is `ke` + `neng` (可能), not the
 /// equally whole `ken` + `eng`.
 pub fn segment(buffer: &str) -> (Vec<&str>, &str) {
-    if let Some(word) = phrase_for(buffer) {
-        if let Some(syllables) = split_for_word(buffer, word) {
-            return (syllables, "");
-        }
+    if let Some(word) = phrase_for(buffer)
+        && let Some(syllables) = split_for_word(buffer, word)
+    {
+        return (syllables, "");
     }
     // Best split of each suffix, by covered bytes then syllable
     // count, longest first syllable winning ties.  The buffer is a
@@ -1129,7 +1129,7 @@ impl Pinyin {
             // three, so they never crowd out the composed phrase
             // and the characters.
             let mut offered = 0;
-            for (key, word) in PHRASE_TABLE
+            for (_key, word) in PHRASE_TABLE
                 .iter()
                 .filter(|(key, _)| key.len() > self.buffer.len() && key.starts_with(&self.buffer))
             {
@@ -1147,10 +1147,8 @@ impl Pinyin {
             // The composed phrase only where no table word matched:
             // a completion (`niha` -> 你好) outranks composing the
             // syllables as typed (`ni` + `ha` -> 你哈).
-            if !exact {
-                if let Some(phrase) = self.phrase() {
-                    push(&mut out, &phrase, self.phrase_len(), true);
-                }
+            if !exact && let Some(phrase) = self.phrase() {
+                push(&mut out, &phrase, self.phrase_len(), true);
             }
             for take in (2..syllables.len()).rev() {
                 let prefix: String = syllables[..take].concat();
@@ -1167,7 +1165,7 @@ impl Pinyin {
                 push(&mut out, &ch.to_string(), first_len, false);
             }
             let mut offered = 0;
-            for (key, word) in PHRASE_TABLE
+            for (_key, word) in PHRASE_TABLE
                 .iter()
                 .filter(|(key, _)| key.len() >= self.buffer.len() && key.starts_with(&self.buffer))
             {

@@ -230,6 +230,7 @@ pub(super) fn sheet_hit(t: &Theme, f: &Fonts, rows: &SheetRows, body: &str, fiel
 }
 
 /// Whether (x, y) falls outside the card shown by `shown`.
+#[allow(dead_code)]
 pub(super) fn sheet_miss(
     t: &Theme,
     f: &Fonts,

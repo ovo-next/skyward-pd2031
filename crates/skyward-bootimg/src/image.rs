@@ -220,7 +220,7 @@ mod tests {
         let mut bytes = Vec::new();
         Header::V0(header).write(&mut bytes).unwrap();
         let page = 2048usize;
-        let mut put = |bytes: &mut Vec<u8>, part: &[u8]| {
+        let put = |bytes: &mut Vec<u8>, part: &[u8]| {
             bytes.resize(bytes.len().div_ceil(page) * page, 0);
             bytes.extend_from_slice(part);
         };

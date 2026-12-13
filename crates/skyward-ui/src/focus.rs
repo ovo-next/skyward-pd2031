@@ -204,10 +204,7 @@ pub fn lit(t: &Theme, stop: Stop, r: Rect, keypad: bool) -> (Rect, f32) {
         Stop::Hit(
             Action::Confirm(_)
             | Action::Slider(_)
-            | Action::OpenData
             | Action::ExportLogs
-            | Action::Unpick
-            | Action::Paste
             | Action::PickTicked(_)
             | Action::DeleteTicked
             | Action::CloseSearch,
@@ -220,7 +217,7 @@ pub fn lit(t: &Theme, stop: Stop, r: Rect, keypad: bool) -> (Rect, f32) {
         }
         // The other capsules: the path's folders, the text that leaves a
         // page, and the search bar.
-        Stop::Hit(Action::OpenAncestor(_) | Action::Skip | Action::Open(Screen::Search)) => (r, r.h / 2.0),
+        Stop::Hit(Action::OpenAncestor(_) | Action::Open(Screen::Search)) => (r, r.h / 2.0),
         Stop::Hit(_) => {
             let (dx, dy) = (m.dp(ROW_INSET_X_DP), m.dp(ROW_INSET_Y_DP));
             (
