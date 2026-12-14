@@ -400,25 +400,39 @@ static int g_deferred_audio = -1, g_rsv_adsp = -1, g_mblock_null;
 static int g_lk_load = -1, g_lk_sysram = -1, g_tfa_bound = -1;
 static int g_usb_audio_drv = -1, g_machine_fail, g_adsp_disable;
 
-/* Number of ALSA cards per /proc/asound/cards (lines starting with a
- * digit); -1 if unreadable, 0 for "--- no soundcards ---". */
-static int card_count(void) {
-    ap_file *f = ap_fopen_r("/proc/asound/cards");
-    if (!f) return -1;
-    char line[512]; int n = 0;
-    while (ap_fgets(line, sizeof(line), f))
-        if (line[0] >= '0' && line[0] <= '9') n++;
-    ap_fclose(f);
-    return n;
+/* media24: /proc/asound/cards card lines start with a SPACE then
+ * the index (" 0 [mt6853mt6359 ]: ..."), so counting lines whose
+ * first char is a digit always yielded 0 on PD2031 (run_0_f3ac.log:
+ * card present, sys_cards=1, probe card_before=0, route/tone
+ * skipped). Skip leading blanks, require digit + space/bracket. */
+static int card_line_is_card(const char *line) {
+    while (*line == ' ' || *line == '\t') line++;
+    if (*line < '0' || *line > '9') return 0;
+    while (*line >= '0' && *line <= '9') line++;
+    return *line == ' ' || *line == '\t' || *line == '[';
 }
 static int sys_card_count(void) {
     ap_dir *d = ap_opendir("/sys/class/sound");
     if (!d) return -1;
     int n = 0; struct dirent *e;
     while ((e = ap_readdir(d)) != NULL)
-        if (!strncmp(e->d_name, "card", 4)) n++;
+        if (!strncmp(e->d_name, "card", 4) &&
+            e->d_name[4] >= '0' && e->d_name[4] <= '9') n++;
     ap_closedir(d);
     return n;
+}
+/* Number of ALSA cards; -1 only if both proc and sysfs unreadable.
+ * sysfs fallback: /sys/class/sound/card<N> is authoritative even if
+ * proc parsing ever regresses again. */
+static int card_count(void) {
+    int sys_n = sys_card_count();
+    ap_file *f = ap_fopen_r("/proc/asound/cards");
+    if (!f) return sys_n;
+    char line[512]; int n = 0;
+    while (ap_fgets(line, sizeof(line), f))
+        if (card_line_is_card(line)) n++;
+    ap_fclose(f);
+    return n > sys_n ? n : sys_n;
 }
 static void dump_cards(const char *label) {
     logf_("cards[%s] proc_cards=%d sys_cards=%d elapsed=%lld ms", label,
