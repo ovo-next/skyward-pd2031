@@ -358,7 +358,13 @@ impl App {
                 sp.search_words = Some((key, widgets::search_words(&t, f, fold.bar, fold.hint)));
             }
         }
-        if let (Some(press), None) = (sp.row_press.filter(|p| now >= p.rise), &sp.row_art) {
+        if let (Some(press), None) = (sp.row_press.filter(|p| now >= p.rise), &sp.row_art)
+            && {
+                let page = &sp.frame.as_ref().expect("rendered above").canvas;
+                let (_, _, rw, rh) = row_part(press.rect, page);
+                rw > 0 && rh > 0
+            }
+        {
             let page = &sp.frame.as_ref().expect("rendered above").canvas;
             let (x, y, rw, rh) = row_part(press.rect, page);
             let pressed = t.pressed();

@@ -627,7 +627,13 @@ impl App {
         // The row a finger holds, drawn once more as held down when it
         // starts darkening, and only that row: a finger that moves on
         // before then never waits for it.
-        if let (Some(press), None) = (self.row_press.filter(|p| now >= p.rise), &self.row_art) {
+        if let (Some(press), None) = (self.row_press.filter(|p| now >= p.rise), &self.row_art)
+            && {
+                let page = &self.frame.as_ref().expect("rendered above").canvas;
+                let (_, _, rw, rh) = row_part(press.rect, page);
+                rw > 0 && rh > 0
+            }
+        {
             let page = &self.frame.as_ref().expect("rendered above").canvas;
             let (x, y, rw, rh) = row_part(press.rect, page);
             let pressed = t.pressed();

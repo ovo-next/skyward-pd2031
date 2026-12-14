@@ -1850,13 +1850,18 @@ fn row_wide(t: &Theme, r: Rect) -> bool {
 }
 
 /// The whole pixels of the page's `canvas` a held row's `rect` covers:
-/// left, top, width and height.
+/// left, top, width and height. Cut to the rows and columns the canvas
+/// actually holds: a page still sliding in, or scrolled so the row runs
+/// past the drawn band, holds only part of the row, and cropping past
+/// that part aborts the whole recovery (the black screen of 2026-12-14:
+/// unlock, Home, a held row, `crop` past the held band). An empty part
+/// means the row is not drawn yet and there is nothing to darken.
 fn row_part(r: Rect, canvas: &Canvas) -> (u32, u32, u32, u32) {
-    let (x0, y0) = (r.x.floor().max(0.0) as u32, r.y.floor().max(0.0) as u32);
-    let (x1, y1) = (
-        ((r.x + r.w).ceil() as u32).min(canvas.w),
-        ((r.y + r.h).ceil() as u32).min(canvas.h),
-    );
+    let (held, cols) = (canvas.held(), canvas.cols());
+    let x0 = (r.x.floor().max(0.0) as u32).clamp(cols.start, cols.end);
+    let y0 = (r.y.floor().max(0.0) as u32).clamp(held.start, held.end);
+    let x1 = ((r.x + r.w).ceil().max(0.0) as u32).clamp(x0, cols.end);
+    let y1 = ((r.y + r.h).ceil().max(0.0) as u32).clamp(y0, held.end);
     (x0, y0, x1 - x0, y1 - y0)
 }
 
@@ -3238,5 +3243,24 @@ impl App {
         self.shown = None;
         self.layer = None;
         self.dirty = true;
+    }
+}
+
+#[cfg(test)]
+mod row_part_tests {
+    use super::*;
+
+    #[test]
+    fn a_held_row_is_cut_to_the_band_the_page_holds() {
+        // The 2026-12-14 black screen: the page held only part of the row
+        // (sliding in / past the drawn band) and crop aborted on the rest.
+        let page = Canvas::band(1080, 3000, 0..2400, 0..700, Rgba::rgb(0, 0, 0));
+        let row = Rect::new(40.0, 2300.0, 1000.0, 200.0);
+        assert_eq!(row_part(row, &page), (40, 2300, 660, 100));
+        let (x, y, w, h) = row_part(row, &page);
+        let _ = page.crop(x, y, w, h);
+        // Wholly past the band: empty, and the callers skip it.
+        let below = Rect::new(40.0, 2600.0, 1000.0, 100.0);
+        assert_eq!(row_part(below, &page).3, 0);
     }
 }
