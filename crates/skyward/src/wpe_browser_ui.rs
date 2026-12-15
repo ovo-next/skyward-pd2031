@@ -248,6 +248,19 @@ pub struct Browser {
     /// redraws just the status bar over the blit.
     chrome_stale: bool,
     last_uri: String,
+    /// A page touch held back until it proves itself a scroll
+    /// or a tap: (x, y, down-at-ms). Forwarding every jitter
+    /// move at once turns a tap on a small desktop link into
+    /// a scroll in the engine and the click never fires —
+    /// the desktop page that "cannot be clicked". Within the
+    /// slop the down stands unsent; lifting sends down+up
+    /// whole, travelling past the slop sends down then the
+    /// moves, and holding still flushes it for long-press.
+    pending_touch: Option<(f32, f32, u64)>,
+    /// Desktop addresses already sent to their mobile twin
+    /// this session, so a site that bounces back to the
+    /// desktop host is not fought in a redirect loop.
+    mobile_redirected: Vec<String>,
 }
 
 /// A pinch as it began, so each move recomputes the
@@ -354,6 +367,8 @@ impl Browser {
             pinch: None,
             chrome_stale: true,
             last_uri: String::new(),
+            pending_touch: None,
+            mobile_redirected: Vec::new(),
         })
     }
 
@@ -561,10 +576,32 @@ impl Browser {
                         self.view_scale = 1.0;
                         self.view_ox = 0.0;
                         self.view_oy = 0.0;
+                        // A link tapped inside the page never
+                        // passes the address bar's rewrite, so
+                        // a desktop host landed on in mobile
+                        // mode is sent to its mobile twin here.
+                        // Each address once: a site bouncing
+                        // back is left standing, not looped.
+                        if !self.prefs.desktop {
+                            let uri = self.session.state.uri.clone();
+                            let target = mobile_url(&uri, false);
+                            if target != uri && !self.mobile_redirected.contains(&uri) {
+                                self.mobile_redirected.push(uri);
+                                self.session.send(Cmd::Load(target));
+                            }
+                        }
                     }
                 }
                 BrowserEvent::Snapshot { .. } | BrowserEvent::Heartbeat { .. } => {}
             }
+        }
+        // A held page touch flushes after a still moment, so
+        // long-press and text selection still reach the page.
+        if let Some((x, y, since)) = self.pending_touch
+            && now.saturating_sub(since) >= 300
+        {
+            self.pending_touch = None;
+            self.viewport_touch(TouchPhase::Down, x, y, now);
         }
         if polled.eof && self.eof_since.is_none() {
             self.eof_since = Some(now);
@@ -665,7 +702,7 @@ impl Browser {
                     && self.layout.hit(x, y) == Hit::Viewport
                     && self.keyboard.is_none()
                 {
-                    if self.finger == Finger::Viewport {
+                    if self.finger == Finger::Viewport && self.pending_touch.take().is_none() {
                         let (px, py) = self.primary_pos;
                         self.viewport_touch(TouchPhase::Cancel, px, py, at);
                     }
@@ -807,7 +844,10 @@ impl Browser {
                     return false;
                 }
                 self.finger = Finger::Viewport;
-                self.viewport_touch(TouchPhase::Down, x, y, at);
+                // Held back within the tap slop (see
+                // `pending_touch`): a tap must reach the page
+                // as a click, not as a jitter scroll.
+                self.pending_touch = Some((x, y, at));
                 false
             }
             Hit::Status | Hit::Title => {
@@ -820,7 +860,16 @@ impl Browser {
     fn moved(&mut self, x: f32, y: f32, at: u64) {
         self.last_pos = (x, y);
         match self.finger {
-            Finger::Viewport => self.viewport_touch(TouchPhase::Move, x, y, at),
+            Finger::Viewport => {
+                if let Some((dx, dy, _)) = self.pending_touch {
+                    if dist((dx, dy), (x, y)) <= self.layout.dp(6.0) {
+                        return;
+                    }
+                    self.pending_touch = None;
+                    self.viewport_touch(TouchPhase::Down, dx, dy, at);
+                }
+                self.viewport_touch(TouchPhase::Move, x, y, at)
+            }
             Finger::Pan { start_x, start_y, last_x, last_y, moved } => {
                 let moved = moved || dist((start_x, start_y), (x, y)) > self.layout.dp(8.0);
                 if moved {
@@ -904,7 +953,14 @@ impl Browser {
         let finger = std::mem::replace(&mut self.finger, Finger::Idle);
         match finger {
             Finger::Viewport => {
-                self.viewport_touch(TouchPhase::Up, x, y, at);
+                if let Some((dx, dy, _)) = self.pending_touch.take() {
+                    // A tap whole: down and up at the point
+                    // touched, no jitter between them.
+                    self.viewport_touch(TouchPhase::Down, dx, dy, at);
+                    self.viewport_touch(TouchPhase::Up, dx, dy, at);
+                } else {
+                    self.viewport_touch(TouchPhase::Up, x, y, at);
+                }
                 false
             }
             Finger::Pan { start_x, start_y, moved, .. } => {

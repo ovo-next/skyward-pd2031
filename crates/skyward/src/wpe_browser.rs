@@ -445,18 +445,71 @@ pub fn normalize_url(input: &str) -> Option<String> {
 
 /// A site whose desktop host stays desktop however mobile the user
 /// agent claims to be — the engine still reports a 1080 CSS px screen
-/// at DPR 1, and Bilibili judges by more than the agent — is sent to
-/// its mobile host outright in mobile mode, instead of waiting for a
-/// redirect that never comes. Desktop mode keeps the address as is.
+/// at DPR 1, and many CN sites judge by more than the agent, or
+/// simply never redirect — is sent to its mobile host outright in
+/// mobile mode, instead of waiting for a redirect that never comes.
+/// Desktop mode keeps the address as is.
+///
+/// Two kinds of rule: hosts whose mobile twin takes the same path
+/// (Bilibili video pages, Baidu search, iQIYI) keep the whole
+/// address; hosts whose mobile paths differ (Taobao/JD/Weibo deep
+/// links are not the desktop path on the mobile host) are rewritten
+/// at the root only, so a typed domain or a start-page tile lands
+/// mobile without breaking a deep link someone pasted.
 pub fn mobile_url(url: &str, desktop: bool) -> String {
     if desktop {
         return url.to_string();
     }
-    for scheme in ["https://www.bilibili.com", "http://www.bilibili.com"] {
-        if let Some(rest) = url.strip_prefix(scheme)
-            && (rest.is_empty() || rest.starts_with(['/', '?', '#']))
-        {
-            return format!("https://m.bilibili.com{rest}");
+    // (desktop host, mobile host, keep the path)
+    const RULES: &[(&str, &str, bool)] = &[
+        ("www.bilibili.com", "m.bilibili.com", true),
+        ("bilibili.com", "m.bilibili.com", true),
+        ("www.baidu.com", "m.baidu.com", true),
+        ("baidu.com", "m.baidu.com", true),
+        ("www.iqiyi.com", "m.iqiyi.com", true),
+        ("iqiyi.com", "m.iqiyi.com", true),
+        ("www.weibo.com", "m.weibo.cn", false),
+        ("weibo.com", "m.weibo.cn", false),
+        ("m.weibo.com", "m.weibo.cn", false),
+        ("www.jd.com", "m.jd.com", false),
+        ("jd.com", "m.jd.com", false),
+        ("www.taobao.com", "m.taobao.com", false),
+        ("taobao.com", "m.taobao.com", false),
+        ("www.tmall.com", "m.tmall.com", false),
+        ("tmall.com", "m.tmall.com", false),
+        ("www.163.com", "3g.163.com", false),
+        ("163.com", "3g.163.com", false),
+        ("news.163.com", "3g.163.com", false),
+        ("www.youku.com", "m.youku.com", false),
+        ("youku.com", "m.youku.com", false),
+        ("www.sohu.com", "m.sohu.com", false),
+        ("www.sina.com.cn", "m.sina.cn", false),
+        ("www.qq.com", "m.qq.com", false),
+        ("www.toutiao.com", "m.toutiao.com", false),
+    ];
+    for scheme in ["https://", "http://"] {
+        let Some(after) = url.strip_prefix(scheme) else { continue };
+        for (host, mobile, keep_path) in RULES {
+            if let Some(rest) = after.strip_prefix(host)
+                && (rest.is_empty() || rest.starts_with(['/', '?', '#']))
+            {
+                if *keep_path {
+                    return format!("https://{mobile}{rest}");
+                }
+                if rest.is_empty() || rest == "/" {
+                    return format!("https://{mobile}/");
+                }
+                return url.to_string();
+            }
+        }
+        // NetEase Music: the mobile host takes /m/song for /song.
+        if let Some(rest) = after.strip_prefix("music.163.com") {
+            if rest.is_empty() || rest == "/" {
+                return "https://y.music.163.com/m/".to_string();
+            }
+            if let Some(q) = rest.strip_prefix("/song?") {
+                return format!("https://y.music.163.com/m/song?{q}");
+            }
         }
     }
     url.to_string()
@@ -614,16 +667,21 @@ pub enum Hit {
 /// is a plain form to the same domestic engine the address bar
 /// searches with.
 pub fn start_page_html(desktop: bool) -> String {
+    // Tiles point at the mobile host outright in mobile mode:
+    // a tile tap navigates inside the page, where no address-bar
+    // rewrite stands between the tap and the desktop host.
+    let pick = |mobile: &'static str, desk: &'static str| if desktop { desk } else { mobile };
     let links: [(&str, &str); 8] = [
-        ("百度", "https://www.baidu.com/"),
-        ("哔哩哔哩", if desktop { "https://www.bilibili.com/" } else { "https://m.bilibili.com/" }),
+        ("百度", pick("https://m.baidu.com/", "https://www.baidu.com/")),
+        ("哔哩哔哩", pick("https://m.bilibili.com/", "https://www.bilibili.com/")),
         ("知乎", "https://www.zhihu.com/"),
-        ("微博", "https://weibo.com/"),
-        ("京东", "https://www.jd.com/"),
-        ("淘宝", "https://www.taobao.com/"),
-        ("网易新闻", "https://www.163.com/"),
+        ("微博", pick("https://m.weibo.cn/", "https://weibo.com/")),
+        ("京东", pick("https://m.jd.com/", "https://www.jd.com/")),
+        ("淘宝", pick("https://m.taobao.com/", "https://www.taobao.com/")),
+        ("网易新闻", pick("https://3g.163.com/", "https://www.163.com/")),
         ("GitHub", "https://github.com/"),
     ];
+    let search_action = pick("https://m.baidu.com/s", "https://www.baidu.com/s");
     let mut tiles = String::new();
     for (name, url) in links {
         tiles.push_str(&format!("<a class=tile href=\"{url}\">{name}</a>"));
@@ -642,7 +700,7 @@ button{{font-size:20px;padding:16px 26px;border:0;border-radius:999px;background
 text-decoration:none;font-size:22px;text-align:center}}\
 p{{color:#888;font-size:16px;margin-top:36px;line-height:1.6}}\
 </style></head><body><h1>Skyward 浏览器</h1>\
-<form action=\"https://www.baidu.com/s\" method=get>\
+<form action=\"{search_action}\" method=get>\
 <input name=wd type=search placeholder=\"搜索或输入网址\" autocomplete=off>\
 <button type=submit>搜索</button></form>\
 <div class=grid>{tiles}</div>\
@@ -1170,11 +1228,16 @@ impl Session {
             ("WPE_FEATURES_ON".to_string(), "ForceCompositingMode".to_string()),
             ("WEBKIT_SKIA_ENABLE_CPU_RENDERING".to_string(), "1".to_string()),
             ("WPE_EXPLICIT_SYNC".to_string(), "1".to_string()),
-            // media6: engine's own fence gate + Skia font root +
-            // forced @font-face family until system fonts proven.
+            // media6: engine's own fence gate + Skia font root.
+            // The forced @font-face family is OFF now: system
+            // fonts are proven (CJK/emoji open, text renders),
+            // the file:// face never loads from https pages
+            // (NetworkError in every log), and forcing
+            // `body,body *` family overrode icon fonts —
+            // private-use glyphs came out tofu/abnormal.
             ("WPE_USE_EXPLICIT_SYNC".to_string(), "1".to_string()),
             ("ANDROID_ROOT".to_string(), "/system".to_string()),
-            ("WPE_FORCE_FONT".to_string(), "1".to_string()),
+            ("WPE_FORCE_FONT".to_string(), "0".to_string()),
             ("WPE_EGL_SHIM".to_string(), "1".to_string()),
             ("WPE_LOG_SHIM".to_string(), "1".to_string()),
             ("WEBKIT_FORCE_VBLANK_TIMER".to_string(), "1".to_string()),
@@ -1671,12 +1734,24 @@ mod tests {
     fn the_start_page_searches_and_links_without_a_network() {
         let html = start_page_html(false);
         assert!(html.contains("Skyward 浏览器"));
-        assert!(html.contains("action=\"https://www.baidu.com/s\""));
+        assert!(html.contains("action=\"https://m.baidu.com/s\""));
         assert!(html.contains("https://m.bilibili.com/"));
+        assert!(html.contains("https://m.jd.com/") && html.contains("https://m.weibo.cn/"));
         assert!(start_page_html(true).contains("https://www.bilibili.com/"));
+        assert!(start_page_html(true).contains("action=\"https://www.baidu.com/s\""));
         assert_eq!(mobile_url("https://www.bilibili.com/video/BV1", false), "https://m.bilibili.com/video/BV1");
         assert_eq!(mobile_url("https://www.bilibili.com/video/BV1", true), "https://www.bilibili.com/video/BV1");
         assert_eq!(mobile_url("https://www.bilibili.com.evil.example/", false), "https://www.bilibili.com.evil.example/");
+        // Same-path hosts keep the address; root-only hosts
+        // rewrite the root and leave deep links standing.
+        assert_eq!(mobile_url("https://www.baidu.com/s?wd=x", false), "https://m.baidu.com/s?wd=x");
+        assert_eq!(mobile_url("https://www.jd.com/", false), "https://m.jd.com/");
+        assert_eq!(mobile_url("https://www.jd.com", false), "https://m.jd.com/");
+        assert_eq!(mobile_url("https://item.jd.com/123.html", false), "https://item.jd.com/123.html");
+        assert_eq!(mobile_url("https://weibo.com/", false), "https://m.weibo.cn/");
+        assert_eq!(mobile_url("https://weibo.com/u/123", false), "https://weibo.com/u/123");
+        assert_eq!(mobile_url("https://music.163.com/song?id=1", false), "https://y.music.163.com/m/song?id=1");
+        assert_eq!(mobile_url("https://www.taobao.com/", true), "https://www.taobao.com/");
         assert!(html.contains("name=wd"));
     }
 
