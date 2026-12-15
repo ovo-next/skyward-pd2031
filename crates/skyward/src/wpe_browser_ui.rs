@@ -62,6 +62,19 @@ const REPEAT_EVERY_MS: u64 = 60;
 /// whatever phase it landed, which is what swung the rate
 /// and flickered.
 const PRESENT_EVERY_US: u64 = 16_667;
+/// A/B switch (media26-nogrid): when false, frame reads are
+/// not gated to the fixed grid above — a new frame is read
+/// and presented as soon as the loop sees it, leaving the
+/// surface's flip/vsync wait as the only pacing. The grid's
+/// phase owes nothing to the panel's vsync, so grid + flip
+/// double-pacing may quantise presents to the next vsync
+/// (38 fps presented median, 17.6 ms present, 22.7 ms frame
+/// age on 2026-12-14) and coalesce launcher frames unread.
+/// Risk: the grid was added to cure flicker from presents
+/// chasing launcher frames at arbitrary phase; with it off
+/// that flicker may return. Flip back to true to restore
+/// media25 pacing exactly.
+const PRESENT_GRID: bool = false;
 /// Presents between `browser present-skyward` timing lines.
 const LOG_EVERY_PRESENTS: u64 = 60;
 
@@ -380,7 +393,7 @@ impl Browser {
     /// 12 ms poll is what stops a frame that landed just
     /// after a slot waiting a whole extra poll period.
     pub fn present_due_in_ms(&self, now: u64) -> u64 {
-        if self.frame_pending || self.next_present_us == 0 {
+        if !PRESENT_GRID || self.frame_pending || self.next_present_us == 0 {
             return 0;
         }
         let now_us = now.saturating_mul(1000);
@@ -505,7 +518,7 @@ impl Browser {
         // launcher replaces meanwhile coalesce unread. A frame
         // already read and awaiting its draw is not replaced
         // by a second read in the same slot.
-        let due = now.saturating_mul(1000) >= self.next_present_us;
+        let due = !PRESENT_GRID || now.saturating_mul(1000) >= self.next_present_us;
         let read_frame = (due && !self.frame_pending) || self.session.frame.is_none();
         let polled = self.session.poll_gated(read_frame);
         self.log_coalesced += polled.coalesced;
@@ -1440,7 +1453,7 @@ impl Browser {
         }
         self.frame_pending = false;
         let now_us = now.saturating_mul(1000);
-        self.next_present_us = present_slot(self.next_present_us, now_us);
+        self.next_present_us = if PRESENT_GRID { present_slot(self.next_present_us, now_us) } else { 0 };
         self.presents += 1;
         if self.log_presents == 0 {
             self.log_window_start_ms = now;
@@ -1488,7 +1501,7 @@ impl Browser {
         let n = self.log_presents as f64;
         let (frame_w, frame_h) = self.session.frame.as_ref().map_or((0, 0), |f| (f.w, f.h));
         let line = format!(
-            "browser present-skyward presents={} presented_fps={:.1} read_ms={:.2}/{:.2} blit_ms={:.2}/{:.2} age_ms={} coalesced={} retries={} frame={}x{} viewport={}x{} gap_ms={:.1}/{:.1} wait_ms={} draw_ms={:.2}/{:.2} early={} chrome={} kinds={}/{}/{} bytes_kib={}",
+            "browser present-skyward presents={} presented_fps={:.1} read_ms={:.2}/{:.2} blit_ms={:.2}/{:.2} age_ms={} coalesced={} retries={} frame={}x{} viewport={}x{} gap_ms={:.1}/{:.1} wait_ms={} draw_ms={:.2}/{:.2} early={} chrome={} kinds={}/{}/{} bytes_kib={} grid={}",
             self.presents,
             if now > self.log_window_start_ms { (self.log_presents.saturating_sub(1)) as f64 * 1000.0 / (now - self.log_window_start_ms) as f64 } else { 0.0 },
             self.log_read_ms / n,
@@ -1521,6 +1534,7 @@ impl Browser {
             self.log_delta,
             self.log_ppm,
             self.log_bytes / self.log_presents.max(1) / 1024,
+            if PRESENT_GRID { "on" } else { "off" },
         );
         eprintln!("{line}");
         let _ = skyward_sys::kmsg(&line);
