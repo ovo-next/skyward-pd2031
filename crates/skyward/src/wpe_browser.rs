@@ -522,12 +522,13 @@ pub fn mobile_url(url: &str, desktop: bool) -> String {
 /// 25.7 dp in the theme's metrics, so 52 dp holds it whole.
 pub const STATUS_DP: f32 = 52.0;
 /// The button row's height, in dp: back, forward, reload/stop,
-/// the title, close. 56 dp targets are generous to a finger.
-pub const BUTTON_ROW_DP: f32 = 56.0;
+/// the title, close. 66 dp row, 60 dp targets: ovo found
+/// the 56 dp chrome small on the 480-density panel (media30).
+pub const BUTTON_ROW_DP: f32 = 66.0;
 /// The address row's height, in dp.
-pub const URL_ROW_DP: f32 = 52.0;
+pub const URL_ROW_DP: f32 = 60.0;
 /// A chrome button's width, in dp, and its touch target.
-pub const BUTTON_DP: f32 = 56.0;
+pub const BUTTON_DP: f32 = 60.0;
 /// How far in from the bottom edge a swipe-up exit begins, in
 /// dp: under the keyboard's own bottom padding, so the gesture
 /// is the edge's, not a key's.
@@ -540,8 +541,8 @@ pub const SWIPE_DP: f32 = 64.0;
 
 /// Where everything stands on a panel of `w`×`h` at
 /// `px_per_dp`. On the PD2031 (1080×2400, density 480, so
-/// 3 px/dp): status 156 px, chrome 324 px (168 + 156), and the
-/// viewport 1080×1920 under them.
+/// 3 px/dp): status 156 px, chrome 378 px (198 + 180), and the
+/// viewport 1080×1866 under them.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Layout {
     pub w: u32,
@@ -671,7 +672,7 @@ pub fn start_page_html(desktop: bool) -> String {
     // a tile tap navigates inside the page, where no address-bar
     // rewrite stands between the tap and the desktop host.
     let pick = |mobile: &'static str, desk: &'static str| if desktop { desk } else { mobile };
-    let links: [(&str, &str); 8] = [
+    let links: [(&str, &str); 12] = [
         ("百度", pick("https://m.baidu.com/", "https://www.baidu.com/")),
         ("哔哩哔哩", pick("https://m.bilibili.com/", "https://www.bilibili.com/")),
         ("知乎", "https://www.zhihu.com/"),
@@ -680,6 +681,10 @@ pub fn start_page_html(desktop: bool) -> String {
         ("淘宝", pick("https://m.taobao.com/", "https://www.taobao.com/")),
         ("网易新闻", pick("https://3g.163.com/", "https://www.163.com/")),
         ("GitHub", "https://github.com/"),
+        ("抖音", "https://www.douyin.com/"),
+        ("小红书", "https://www.xiaohongshu.com/"),
+        ("搜狐", pick("https://m.sohu.com/", "https://www.sohu.com/")),
+        ("新浪", pick("https://sina.cn/", "https://www.sina.com.cn/")),
     ];
     let search_action = pick("https://m.baidu.com/s", "https://www.baidu.com/s");
     let mut tiles = String::new();
@@ -690,15 +695,15 @@ pub fn start_page_html(desktop: bool) -> String {
         "<!DOCTYPE html><html lang=zh-CN><head><meta charset=utf-8>\
 <meta name=viewport content=\"width=device-width,initial-scale=1\">\
 <title>Skyward 浏览器</title><style>\
-body{{font-family:sans-serif;margin:0;padding:48px 28px;background:#f3f3f3;color:#111}}\
-h1{{font-size:34px;margin:24px 0 28px}}\
-form{{display:flex;gap:12px}}\
-input{{flex:1;font-size:20px;padding:16px 20px;border:0;border-radius:999px;background:#fff;outline:none}}\
-button{{font-size:20px;padding:16px 26px;border:0;border-radius:999px;background:#4a80f7;color:#fff}}\
-.grid{{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:36px}}\
-.tile{{display:block;padding:30px 20px;background:#fff;border-radius:24px;color:#111;\
-text-decoration:none;font-size:22px;text-align:center}}\
-p{{color:#888;font-size:16px;margin-top:36px;line-height:1.6}}\
+body{{font-family:sans-serif;margin:0;padding:64px 32px;background:#f3f3f3;color:#111}}\
+h1{{font-size:46px;margin:28px 0 36px}}\
+form{{display:flex;gap:16px}}\
+input{{flex:1;font-size:27px;padding:22px 28px;border:0;border-radius:999px;background:#fff;outline:none}}\
+button{{font-size:27px;padding:22px 34px;border:0;border-radius:999px;background:#4a80f7;color:#fff}}\
+.grid{{display:grid;grid-template-columns:1fr 1fr;gap:20px;margin-top:44px}}\
+.tile{{display:block;padding:46px 20px;background:#fff;border-radius:28px;color:#111;\
+text-decoration:none;font-size:29px;text-align:center}}\
+p{{color:#888;font-size:21px;margin-top:44px;line-height:1.6}}\
 </style></head><body><h1>Skyward 浏览器</h1>\
 <form action=\"{search_action}\" method=get>\
 <input name=wd type=search placeholder=\"搜索或输入网址\" autocomplete=off>\
@@ -1710,24 +1715,24 @@ mod tests {
         // 1080x2400 at density 480: 3 px to the dp.
         let layout = Layout::new(1080, 2400, 3.0);
         assert_eq!(layout.status_h, 156.0);
-        assert_eq!(layout.chrome_h, 324.0);
-        assert_eq!(layout.viewport_y, 480.0);
-        assert_eq!(layout.viewport_h, 1920);
-        assert_eq!(layout.button_rect(0), (0.0, 156.0, 168.0, 168.0));
-        assert_eq!(layout.button_rect(3), (912.0, 156.0, 168.0, 168.0));
+        assert_eq!(layout.chrome_h, 378.0);
+        assert_eq!(layout.viewport_y, 534.0);
+        assert_eq!(layout.viewport_h, 1866);
+        assert_eq!(layout.button_rect(0), (0.0, 156.0, 180.0, 198.0));
+        assert_eq!(layout.button_rect(3), (900.0, 156.0, 180.0, 198.0));
         assert_eq!(layout.hit(10.0, 10.0), Hit::Status);
-        assert_eq!(layout.hit(84.0, 240.0), Hit::Button(0));
-        assert_eq!(layout.hit(252.0, 240.0), Hit::Button(1));
-        assert_eq!(layout.hit(420.0, 240.0), Hit::Button(2));
-        assert_eq!(layout.hit(996.0, 240.0), Hit::Button(3));
-        assert_eq!(layout.hit(700.0, 240.0), Hit::Title);
-        assert_eq!(layout.hit(540.0, 400.0), Hit::UrlBar);
+        assert_eq!(layout.hit(90.0, 255.0), Hit::Button(0));
+        assert_eq!(layout.hit(270.0, 255.0), Hit::Button(1));
+        assert_eq!(layout.hit(450.0, 255.0), Hit::Button(2));
+        assert_eq!(layout.hit(990.0, 255.0), Hit::Button(3));
+        assert_eq!(layout.hit(630.0, 255.0), Hit::Title);
+        assert_eq!(layout.hit(540.0, 450.0), Hit::UrlBar);
         assert_eq!(layout.hit(540.0, 1000.0), Hit::Viewport);
-        assert_eq!(layout.viewport_xy(540.0, 1000.0, 1920), (540, 520));
-        assert_eq!(layout.viewport_xy(-5.0, 9999.0, 1920), (0, 1919));
+        assert_eq!(layout.viewport_xy(540.0, 1000.0, 1866), (540, 466));
+        assert_eq!(layout.viewport_xy(-5.0, 9999.0, 1866), (0, 1865));
         // Keyboard (732 px) and candidate bar (144 px) over the
-        // viewport's foot leave 1044 px visible.
-        assert_eq!(layout.visible_viewport_h(876.0), 1044);
+        // viewport's foot leave 990 px visible.
+        assert_eq!(layout.visible_viewport_h(876.0), 990);
     }
 
     #[test]

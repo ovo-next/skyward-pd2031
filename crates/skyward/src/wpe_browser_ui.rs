@@ -1076,7 +1076,7 @@ impl Browser {
     /// The settings sheet's rectangle: four rows at the
     /// panel's foot.
     fn sheet_rect(&self) -> (f32, f32, f32, f32) {
-        let h = self.layout.dp(56.0 * 4.0 + 16.0);
+        let h = self.layout.dp(64.0 * 4.0 + 16.0);
         (0.0, self.layout.h as f32 - h, self.layout.w as f32, h)
     }
 
@@ -1102,7 +1102,7 @@ impl Browser {
             self.close_sheet();
             return false;
         }
-        let row = ((y - sy - self.layout.dp(8.0)) / self.layout.dp(56.0)) as usize;
+        let row = ((y - sy - self.layout.dp(8.0)) / self.layout.dp(64.0)) as usize;
         let _ = sx;
         match row {
             0 => {
@@ -1390,7 +1390,7 @@ impl Browser {
                 } else {
                     self.lang.pick(tri("浏览器启动中…", "瀏覽器啟動中…", "The browser is starting…")).to_string()
                 };
-                canvas.text_center(&fonts.body, &text, w / 2.0, layout.viewport_y + layout.viewport_h as f32 / 3.0, layout.dp(16.0), theme.pal.subtitle);
+                canvas.text_center(&fonts.body, &text, w / 2.0, layout.viewport_y + layout.viewport_h as f32 / 3.0, layout.dp(19.0), theme.pal.subtitle);
             }
         }
         // A frame-only present at scale 1: the chrome stands
@@ -1435,7 +1435,7 @@ impl Browser {
         } else {
             state.title.clone()
         };
-        canvas.text_vc(&fonts.heading, &title, tx + layout.dp(4.0), ty + th / 2.0, layout.dp(16.0), theme.pal.text, Some((tw - layout.dp(8.0)).max(0.0)));
+        canvas.text_vc(&fonts.heading, &title, tx + layout.dp(4.0), ty + th / 2.0, layout.dp(19.0), theme.pal.text, Some((tw - layout.dp(8.0)).max(0.0)));
         // The address pill.
         let (ux, uy, uw, uh) = layout.url_rect();
         canvas.fill_round_rect(ux, uy, uw, uh, uh / 2.0, theme.pal.search);
@@ -1445,19 +1445,19 @@ impl Browser {
             None if state.uri.ends_with("/start.html") || state.uri.is_empty() => (self.lang.pick(tri("输入网址或搜索", "輸入網址或搜尋", "Enter an address or search")).to_string(), theme.pal.placeholder),
             None => (state.uri.clone(), theme.pal.text),
         };
-        let text_x = ux + layout.dp(18.0);
-        let room = (uw - layout.dp(36.0)).max(0.0);
+        let text_x = ux + layout.dp(22.0);
+        let room = (uw - layout.dp(44.0)).max(0.0);
         // Editing shows the tail, where the caret stands; a
         // settled address shows its head, where the host is.
         let shown = if self.url_edit.is_some() {
-            tail_fitting(canvas, fonts, &shown, layout.dp(15.0), room)
+            tail_fitting(canvas, fonts, &shown, layout.dp(18.0), room)
         } else {
             shown
         };
-        let end = canvas.text_vc(&fonts.body, &shown, text_x, uy + uh / 2.0, layout.dp(15.0), ink, Some(room));
+        let end = canvas.text_vc(&fonts.body, &shown, text_x, uy + uh / 2.0, layout.dp(18.0), ink, Some(room));
         if self.url_edit.is_some() && self.caret_phase {
             let cx = if self.url_fresh { text_x } else { end + layout.dp(2.0) };
-            canvas.fill_rect(cx, uy + uh / 2.0 - layout.dp(10.0), layout.dp(1.5), layout.dp(20.0), theme.pal.accent);
+            canvas.fill_rect(cx, uy + uh / 2.0 - layout.dp(12.0), layout.dp(2.0), layout.dp(24.0), theme.pal.accent);
         }
         if state.loading {
             let share = (state.progress_permille as f32 / 1000.0).clamp(0.05, 1.0);
@@ -1467,9 +1467,9 @@ impl Browser {
         if let Some(error) = &state.error
             && self.session.frame.is_some()
         {
-            let eh = layout.dp(40.0);
+            let eh = layout.dp(46.0);
             canvas.fill_rect(0.0, layout.viewport_y, w, eh, theme.pal.danger_soft);
-            canvas.text_vc(&fonts.body, error, layout.dp(16.0), layout.viewport_y + eh / 2.0, layout.dp(14.0), theme.pal.danger, Some(w - layout.dp(32.0)));
+            canvas.text_vc(&fonts.body, error, layout.dp(16.0), layout.viewport_y + eh / 2.0, layout.dp(16.0), theme.pal.danger, Some(w - layout.dp(32.0)));
         }
         // The status bar, live: the loop redraws this whole
         // canvas whenever the clock or a reading changes, frame
@@ -1622,7 +1622,7 @@ impl Browser {
         let (x, y, bw, bh) = layout.button_rect(which);
         let (cx, cy) = (x + bw / 2.0, y + bh / 2.0);
         if self.button_pressed == Some(which) {
-            canvas.fill_circle(cx, cy, layout.dp(24.0), theme.pal.button_press);
+            canvas.fill_circle(cx, cy, layout.dp(29.0), theme.pal.button_press);
         }
         let enabled = match which {
             0 => state.can_back,
@@ -1630,8 +1630,8 @@ impl Browser {
             _ => true,
         };
         let ink = if enabled { theme.pal.text } else { theme.pal.chevron };
-        let s = layout.dp(10.0);
-        let stroke = layout.dp(2.2);
+        let s = layout.dp(12.5);
+        let stroke = layout.dp(2.6);
         match which {
             // Back and forward chevrons.
             0 => {
@@ -1657,7 +1657,7 @@ impl Browser {
             // Menu: three dots.
             4 => {
                 for i in -1..=1 {
-                    canvas.fill_circle(cx, cy + i as f32 * layout.dp(7.0), layout.dp(2.4), ink);
+                    canvas.fill_circle(cx, cy + i as f32 * layout.dp(8.5), layout.dp(3.0), ink);
                 }
             }
             // Close.
@@ -1673,12 +1673,12 @@ impl Browser {
         let (sx, sy, sw, sh) = self.sheet_rect();
         canvas.fill_rect(sx, sy, sw, sh, theme.pal.card);
         canvas.fill_rect(sx, sy, sw, layout.dp(0.5), theme.pal.hairline);
-        let row_h = layout.dp(56.0);
+        let row_h = layout.dp(64.0);
         let label = |canvas: &mut Canvas, row: usize, text: &str| {
-            canvas.text_vc(&fonts.body, text, layout.dp(20.0), sy + layout.dp(8.0) + row_h * row as f32 + row_h / 2.0, layout.dp(16.0), theme.pal.text, None);
+            canvas.text_vc(&fonts.body, text, layout.dp(20.0), sy + layout.dp(8.0) + row_h * row as f32 + row_h / 2.0, layout.dp(18.0), theme.pal.text, None);
         };
         let toggle = |canvas: &mut Canvas, row: usize, on: bool| {
-            let (tw, th) = (layout.dp(52.0), layout.dp(30.0));
+            let (tw, th) = (layout.dp(60.0), layout.dp(36.0));
             let x = sw - layout.dp(20.0) - tw;
             let y = sy + layout.dp(8.0) + row_h * row as f32 + (row_h - th) / 2.0;
             canvas.fill_round_rect(x, y, tw, th, th / 2.0, if on { theme.pal.accent } else { theme.pal.search });
@@ -1687,9 +1687,9 @@ impl Browser {
         };
         label(canvas, 0, self.lang.pick(tri("默认缩放", "預設縮放", "Default zoom")));
         let cy = sy + layout.dp(8.0) + row_h / 2.0;
-        canvas.text_center(&fonts.heading, "−", sw * 0.625, cy, layout.dp(22.0), theme.pal.text);
-        canvas.text_center(&fonts.body, &format!("{}%", self.prefs.zoom_percent), sw * 0.775, cy, layout.dp(16.0), theme.pal.text);
-        canvas.text_center(&fonts.heading, "+", sw * 0.925, cy, layout.dp(22.0), theme.pal.text);
+        canvas.text_center(&fonts.heading, "−", sw * 0.625, cy, layout.dp(26.0), theme.pal.text);
+        canvas.text_center(&fonts.body, &format!("{}%", self.prefs.zoom_percent), sw * 0.775, cy, layout.dp(18.0), theme.pal.text);
+        canvas.text_center(&fonts.heading, "+", sw * 0.925, cy, layout.dp(26.0), theme.pal.text);
         label(canvas, 1, self.lang.pick(tri("双指缩放", "雙指縮放", "Pinch to zoom")));
         toggle(canvas, 1, self.prefs.pinch);
         label(canvas, 2, self.lang.pick(tri("桌面版网页", "桌面版網頁", "Desktop site")));
