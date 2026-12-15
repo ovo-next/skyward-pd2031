@@ -257,10 +257,6 @@ pub struct Browser {
     /// whole, travelling past the slop sends down then the
     /// moves, and holding still flushes it for long-press.
     pending_touch: Option<(f32, f32, u64)>,
-    /// Desktop addresses already sent to their mobile twin
-    /// this session, so a site that bounces back to the
-    /// desktop host is not fought in a redirect loop.
-    mobile_redirected: Vec<String>,
 }
 
 /// A pinch as it began, so each move recomputes the
@@ -368,7 +364,6 @@ impl Browser {
             chrome_stale: true,
             last_uri: String::new(),
             pending_touch: None,
-            mobile_redirected: Vec::new(),
         })
     }
 
@@ -495,7 +490,10 @@ impl Browser {
     /// the panel, or the browser is leaving, and the page
     /// must not be left mid-touch.
     pub fn cancel_finger(&mut self, now: u64) {
-        if self.finger == Finger::Viewport {
+        // A down still held in the tap slop was never sent;
+        // dropping it needs no Cancel on the wire.
+        let held = self.pending_touch.take().is_some();
+        if self.finger == Finger::Viewport && !held {
             let (x, y) = self.last_pos;
             let (vx, vy) = self.layout.viewport_xy(x, y, self.told_h);
             self.session.send(Cmd::Touch { phase: TouchPhase::Cancel, id: 0, x: vx, y: vy, time_ms: now });
@@ -576,20 +574,20 @@ impl Browser {
                         self.view_scale = 1.0;
                         self.view_ox = 0.0;
                         self.view_oy = 0.0;
-                        // A link tapped inside the page never
-                        // passes the address bar's rewrite, so
-                        // a desktop host landed on in mobile
-                        // mode is sent to its mobile twin here.
-                        // Each address once: a site bouncing
-                        // back is left standing, not looped.
-                        if !self.prefs.desktop {
-                            let uri = self.session.state.uri.clone();
-                            let target = mobile_url(&uri, false);
-                            if target != uri && !self.mobile_redirected.contains(&uri) {
-                                self.mobile_redirected.push(uri);
-                                self.session.send(Cmd::Load(target));
-                            }
-                        }
+                        // No in-page mobile redirect here:
+                        // media27 sent a desktop host landed
+                        // on in mobile mode to its mobile
+                        // twin from this event, and ovo got a
+                        // black screen — a keep-path host
+                        // (Baidu search) bouncing m<->www
+                        // with fresh query params defeats a
+                        // per-address once-guard and the page
+                        // reloads forever, viewport black.
+                        // Tiles, the search form, typed
+                        // addresses and session restore still
+                        // land mobile via mobile_url; a deep
+                        // desktop link tapped in-page stands
+                        // desktop and is clickable (tap slop).
                     }
                 }
                 BrowserEvent::Snapshot { .. } | BrowserEvent::Heartbeat { .. } => {}
