@@ -73,7 +73,11 @@
  * Init writes are gated on a device marker (/vendor/etc present) so
  * qemu/host smoke runs can never touch host sysfs.
  *
- * Env gates: WPE_AUDIO_PROBE_SINE=0   skip audible sine
+ * Env gates: WPE_AUDIO_PROBE_SINE=1   audible sine (DEFAULT OFF:
+ *            2026-12-15 ramoops: pcm_writei -> mt6853_afe_pcm_copy
+ *            copy_from_user into AFE SRAM device memory alignment-
+ *            faults the kernel at boot, nested mrdump panic, WDT
+ *            reboot ~37s = black screen entering recovery)
  *            WPE_AUDIO_PROBE_HAL=0    skip HAL service spawn
  *            WPE_AUDIO_PROBE_ROUTE=0  skip mixer route writes
  *            WPE_AUDIO_PROBE_INIT=0   skip fw staging/bind/insmod
@@ -2276,7 +2280,9 @@ static void pcm_child(void) {
         {48000, 2}, {44100, 2}, {48000, 1}, {16000, 1},
     };
     int card = g_pcm_card >= 0 ? g_pcm_card : 0;
-    int sine = !env_off("WPE_AUDIO_PROBE_SINE");
+    /* Default OFF (see header): writei kernel-panics on PD2031. */
+    const char *sine_env = getenv("WPE_AUDIO_PROBE_SINE");
+    int sine = sine_env && !strcmp(sine_env, "1");
     /* Playback devices from /proc/asound/pcm ("00-00: name : ...
      * playback N"); DSP/offload-named devices are skipped -- with
      * the ADSP unloaded their gen_pool is NULL and opening one may
@@ -2608,7 +2614,8 @@ int main(void) {
     alarm(25); /* backstop; launcher kills at 15 s, phases self-bound */
     logf_("start pid=%d uid=%d sine=%d hal=%d route=%d init=%d "
           "insmod=%d on_device=%d", (int)getpid(), (int)getuid(),
-          !env_off("WPE_AUDIO_PROBE_SINE"),
+          (getenv("WPE_AUDIO_PROBE_SINE") &&
+           !strcmp(getenv("WPE_AUDIO_PROBE_SINE"), "1")),
           !env_off("WPE_AUDIO_PROBE_HAL"),
           !env_off("WPE_AUDIO_PROBE_ROUTE"),
           !env_off("WPE_AUDIO_PROBE_INIT"),
