@@ -789,7 +789,7 @@ pub fn music(cx: &Ctx) -> Frame {
         MusicFace::List if cx.state.music_filter == MusicFilter::Online => {
             out.extend(music_filters(&mut c, t, f, l, cx.state.music_filter));
             // Search field under the shelves; Enter searches
-            // Openverse/Jamendo CC music, a tap streams a result.
+            // Kuwo/Kugou online music, a tap streams a result.
             let field = widgets::search_field(
                 &mut c,
                 t,
@@ -805,16 +805,47 @@ pub fn music(cx: &Ctx) -> Frame {
             fields.push((Action::Caret, field.text));
             let mut y = m.dp(252.0);
             if !cx.state.music_online_status.is_empty() {
-                c.text(
-                    &f.body,
-                    &cx.state.music_online_status,
-                    m.margin,
-                    y + m.dp(10.0),
-                    m.dp(14.0),
-                    t.pal.subtitle,
-                    Some(m.w as f32 - m.margin * 2.0),
-                );
-                y += m.dp(30.0);
+                // The status carries search errors in full; wrap
+                // it over up to four lines instead of truncating
+                // the one line that says what went wrong.
+                let width = m.w as f32 - m.margin * 2.0;
+                let mut line = String::new();
+                let mut lines = 0;
+                for ch in cx.state.music_online_status.chars() {
+                    if !line.is_empty()
+                        && c.text_width(&f.body, &line, m.dp(14.0)) > width
+                    {
+                        c.text(
+                            &f.body,
+                            &line,
+                            m.margin,
+                            y + m.dp(10.0),
+                            m.dp(14.0),
+                            t.pal.subtitle,
+                            None,
+                        );
+                        y += m.dp(20.0);
+                        lines += 1;
+                        line = String::new();
+                        if lines >= 4 {
+                            break;
+                        }
+                    }
+                    line.push(ch);
+                }
+                if lines < 4 && !line.is_empty() {
+                    c.text(
+                        &f.body,
+                        &line,
+                        m.margin,
+                        y + m.dp(10.0),
+                        m.dp(14.0),
+                        t.pal.subtitle,
+                        None,
+                    );
+                    y += m.dp(20.0);
+                }
+                y += m.dp(10.0);
             }
             let kb_top = m.h as f32 - widgets::keyboard_height(t);
             let row_h = m.dp(52.0);
@@ -837,8 +868,21 @@ pub fn music(cx: &Ctx) -> Frame {
                     y + row_h / 2.0 + m.dp(6.0),
                     m.dp(16.0),
                     t.pal.text,
-                    Some(m.w as f32 - m.margin * 2.0 - m.dp(64.0)),
+                    Some(m.w as f32 - m.margin * 2.0 - m.dp(116.0)),
                 );
+                if song.dur_sec > 0 {
+                    let dur = format!("{}:{:02}", song.dur_sec / 60, song.dur_sec % 60);
+                    let dur_w = c.text_width(&f.body, &dur, m.dp(14.0));
+                    c.text(
+                        &f.body,
+                        &dur,
+                        m.w as f32 - m.margin - dur_w,
+                        y + row_h / 2.0 + m.dp(5.0),
+                        m.dp(14.0),
+                        t.pal.subtitle,
+                        None,
+                    );
+                }
                 out.push(Hit {
                     rect: Rect::new(m.margin, y, m.w as f32 - m.margin * 2.0, row_h),
                     action: Action::MusicOnlinePick(at),

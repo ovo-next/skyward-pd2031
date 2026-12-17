@@ -925,8 +925,12 @@ fn spawn_audio_probe() {
                 std::thread::sleep(std::time::Duration::from_secs(2));
             }
             let _ = skyward_sys::kmsg("audio-probe: starting from ramdisk");
+            // media36: the HAL service spawn is no longer
+            // disabled -- with the fixed library path it is the
+            // route/ADSP init the mmap path was missing. It
+            // opens no PCM until a stream is created, and the
+            // probe still makes no sound at boot (sine off).
             let child = std::process::Command::new(PROBE)
-                .env("WPE_AUDIO_PROBE_HAL", "0")
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
                 .spawn();

@@ -33,8 +33,7 @@ pub enum MusicFilter {
     Artist,
     /// The folders they were taken from.
     Folder,
-    /// Free online music: search Creative Commons tracks
-    /// (Openverse/Jamendo) and stream them.
+    /// Online music: search Kuwo (Kugou fallback) and stream.
     Online,
 }
 
@@ -75,6 +74,49 @@ impl super::App {
 
     pub fn music_online_songs(&self) -> Vec<MusicSong> {
         self.state.music_online.clone()
+    }
+
+    pub fn music_songs(&self) -> Vec<MusicSong> {
+        self.state.music_songs.clone()
+    }
+
+    /// The length the list knows for `path`, 0 where it does not
+    /// (local files are not probed at scan time).
+    pub fn music_song_dur(&self, path: &str) -> u32 {
+        self.state
+            .music_online
+            .iter()
+            .chain(self.state.music_songs.iter())
+            .find(|song| song.path == path)
+            .map(|song| song.dur_sec)
+            .unwrap_or(0)
+    }
+
+    /// The runtime rotated to a different online song than the
+    /// one tapped (the tapped one was a trial clip): the playing
+    /// face must name the song actually playing, with its real
+    /// length, not the trial's.
+    pub fn music_now_playing(&mut self, song: MusicSong) {
+        let at = match self
+            .state
+            .music_songs
+            .iter()
+            .position(|s| s.path == song.path)
+        {
+            Some(at) => {
+                self.state.music_songs[at] = song;
+                at
+            }
+            None => {
+                self.state.music_songs.push(song);
+                self.state.music_songs.len() - 1
+            }
+        };
+        self.state.music_current = Some(at);
+        self.state.music_playing = true;
+        self.state.music_pos_sec = 0;
+        self.state.music_dur_sec = self.state.music_songs[at].dur_sec;
+        self.refresh();
     }
 
     /// Online search results landed (or failed, with the reason

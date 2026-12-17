@@ -2118,12 +2118,20 @@ struct Pages<'a> {
     music_file: Option<String>,
     /// Stops the stream download thread of the last online song.
     music_stream_stop: Arc<std::sync::atomic::AtomicBool>,
+    /// The playing song's known length, handed to the player so
+    /// its progress bar shows a real duration from the first
+    /// second (a streaming file's size cannot say it yet).
+    music_dur: u32,
 }
 
 /// What online music work tells the pages.
 enum MusicMsg {
     Search(Vec<MusicSong>, String),
     Status(String),
+    /// An online song resolved (possibly after rotating past
+    /// trial clips) and its stream is downloading into `file`:
+    /// start the player on it and name it as now playing.
+    PlayFile { file: String, song: MusicSong },
 }
 
 impl<'a> Pages<'a> {
@@ -2539,6 +2547,7 @@ impl<'a> Pages<'a> {
             music_rx: None,
             music_file: None,
             music_stream_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            music_dur: 0,
         })
     }
 
@@ -3326,61 +3335,162 @@ impl Pages<'_> {
 
     /// Play `path` with the mmap player, replacing any song already
     /// loaded. The player's stderr goes to the recovery log through
-    /// kmsg-tagged lines it writes itself.
+    /// kmsg-tagged lines it writes itself. An online song's path
+    /// is `kuwo:<id>` / `kugou:<hash>`: its stream address is
+    /// resolved on a thread (rotating past trial clips), then
+    /// streamed into the cache file while the player decodes it.
     fn music_play(&mut self, path: &str) {
         self.music_stop();
-        if path.starts_with("https://") {
-            // Online song: stream it into the cache file while
-            // the player decodes it (progressive; the decoder
-            // waits for bytes until the .done marker lands).
-            use std::hash::{Hash, Hasher};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            path.hash(&mut hasher);
-            let file = format!("/tmp/skyward-music/{:016x}.mp3", hasher.finish());
-            let done = format!("{file}.done");
-            let cached = std::fs::metadata(&file).is_ok_and(|m| m.len() > 0)
-                && std::path::Path::new(&done).exists();
-            if !cached {
-                let _ = std::fs::remove_file(&done);
-                self.music_stream_stop
-                    .store(false, std::sync::atomic::Ordering::Relaxed);
-                let stop = self.music_stream_stop.clone();
-                let servers = self.servers.clone();
-                let url = path.to_string();
-                let target = std::path::PathBuf::from(&file);
-                let (tx, rx) = std::sync::mpsc::channel();
-                self.music_rx = Some(rx);
-                std::thread::spawn(move || {
-                    let agent = skyward_net::http::agent(servers);
-                    let mut last = 0u64;
-                    let result = skyward_net::music::stream_to(
-                        &agent,
-                        &url,
-                        &target,
-                        &stop,
-                        &mut |done_b, total| {
-                            if done_b / (256 * 1024) != last {
-                                last = done_b / (256 * 1024);
-                                let _ = tx.send(MusicMsg::Status(if total > 0 {
-                                    format!(
-                                        "在线播放中（已缓冲 {}%）· Openverse/Jamendo CC",
-                                        done_b * 100 / total
-                                    )
-                                } else {
-                                    "在线播放中… · Openverse/Jamendo CC"
-                                        .to_string()
-                                }));
-                            }
-                        },
-                    );
-                    if let Err(e) = result {
-                        let _ = tx.send(MusicMsg::Status(format!(
-                            "在线流失败：{e:#}（检查 WiFi/网络）"
-                        )));
+        self.music_dur = self.app.music_song_dur(path);
+        if path.starts_with("kuwo:") || path.starts_with("kugou:") {
+            // Candidates from the tapped song onward, at most
+            // five: a trial clip rotates to the next one instead
+            // of playing 30 s and stopping.
+            let online = self.app.music_online_songs();
+            let at = online.iter().position(|s| s.path == path).unwrap_or(0);
+            let candidates: Vec<MusicSong> =
+                online.into_iter().skip(at).take(5).collect();
+            let candidates = if candidates.is_empty() {
+                vec![MusicSong {
+                    name: path.to_string(),
+                    path: path.to_string(),
+                    dur_sec: self.music_dur,
+                }]
+            } else {
+                candidates
+            };
+            self.music_stream_stop
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            let stop = self.music_stream_stop.clone();
+            let servers = self.servers.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.music_rx = Some(rx);
+            std::thread::spawn(move || {
+                use skyward_net::music::{OnlineSong, Resolved, Source};
+                let agent = skyward_net::http::agent_timed(
+                    servers.clone(),
+                    Duration::from_secs(8),
+                    Duration::from_secs(10),
+                );
+                for song in &candidates {
+                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
                     }
-                });
-            }
-            self.music_play_file(&file, 0);
+                    let (source, id) = match song.path.split_once(':') {
+                        Some(("kuwo", id)) => (Source::Kuwo, id.to_string()),
+                        Some(("kugou", id)) => (Source::Kugou, id.to_string()),
+                        _ => continue,
+                    };
+                    let ask = OnlineSong {
+                        title: song.name.clone(),
+                        artist: String::new(),
+                        album: String::new(),
+                        dur_sec: song.dur_sec,
+                        source,
+                        id,
+                    };
+                    let _ = tx.send(MusicMsg::Status(format!(
+                        "正在取流《{}》· {}…",
+                        song.name,
+                        source.label()
+                    )));
+                    match skyward_net::music::resolve(&agent, &ask) {
+                        Ok(Resolved::Trial(why)) => {
+                            let _ = skyward_sys::kmsg(&format!(
+                                "music: {} {} is a trial clip ({why}), rotating",
+                                source.label(),
+                                song.path
+                            ));
+                            let _ = tx.send(MusicMsg::Status(format!(
+                                "《{}》是{why}，已跳过，换下一首…",
+                                song.name
+                            )));
+                            continue;
+                        }
+                        Ok(Resolved::Url(url)) => {
+                            use std::hash::{Hash, Hasher};
+                            let mut hasher =
+                                std::collections::hash_map::DefaultHasher::new();
+                            song.path.hash(&mut hasher);
+                            let file = format!(
+                                "/tmp/skyward-music/{:016x}.mp3",
+                                hasher.finish()
+                            );
+                            let done = format!("{file}.done");
+                            let cached =
+                                std::fs::metadata(&file).is_ok_and(|m| m.len() > 0)
+                                    && std::path::Path::new(&done).exists();
+                            if !cached {
+                                let _ = std::fs::remove_file(&done);
+                                let stream_tx = tx.clone();
+                                let stream_stop = stop.clone();
+                                let stream_servers = servers.clone();
+                                let target = std::path::PathBuf::from(&file);
+                                let label = source.label();
+                                std::thread::spawn(move || {
+                                    let agent =
+                                        skyward_net::http::agent(stream_servers);
+                                    let mut last = 0u64;
+                                    let result = skyward_net::music::stream_to(
+                                        &agent,
+                                        &url,
+                                        &target,
+                                        &stream_stop,
+                                        &mut |done_b, total| {
+                                            if done_b / (256 * 1024) != last {
+                                                last = done_b / (256 * 1024);
+                                                let _ = stream_tx.send(
+                                                    MusicMsg::Status(if total > 0 {
+                                                        format!(
+                                                            "在线播放中（已缓冲 {}%）· {label}",
+                                                            done_b * 100 / total
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "在线播放中… · {label}"
+                                                        )
+                                                    }),
+                                                );
+                                            }
+                                        },
+                                    );
+                                    if let Err(e) = result {
+                                        let _ = skyward_sys::kmsg(&format!(
+                                            "music: stream failed: {e:#}"
+                                        ));
+                                        let _ = stream_tx.send(MusicMsg::Status(
+                                            format!(
+                                                "在线流失败：{e:#}（检查 WiFi/网络）"
+                                            ),
+                                        ));
+                                    }
+                                });
+                            }
+                            let _ = tx.send(MusicMsg::PlayFile {
+                                file,
+                                song: song.clone(),
+                            });
+                            return;
+                        }
+                        Err(e) => {
+                            let _ = skyward_sys::kmsg(&format!(
+                                "music: resolve {} {} failed: {e:#}",
+                                source.label(),
+                                song.path
+                            ));
+                            let _ = tx.send(MusicMsg::Status(format!(
+                                "《{}》取流失败：{e:#}，换下一首…",
+                                song.name
+                            )));
+                            continue;
+                        }
+                    }
+                }
+                let _ = tx.send(MusicMsg::Status(
+                    "这几首都是试听版或取流失败，换个关键词或点后面的歌试试"
+                        .to_string(),
+                ));
+            });
             return;
         }
         self.music_play_file(path, 0);
@@ -3392,11 +3502,13 @@ impl Pages<'_> {
             .arg("play")
             .arg(file)
             .arg(start_sec.to_string())
+            .arg(self.music_dur.to_string())
             .spawn()
         {
             Ok(child) => {
                 let _ = skyward_sys::kmsg(&format!(
-                    "music: playing {file} from {start_sec}s pid={}",
+                    "music: playing {file} from {start_sec}s dur={}s pid={}",
+                    self.music_dur,
                     child.id()
                 ));
                 self.music_child = Some(child);
@@ -3410,43 +3522,67 @@ impl Pages<'_> {
         }
     }
 
-    /// Search free online music on a thread; results land via
-    /// `music_told`.
+    /// Search online music (Kuwo, Kugou fallback) on a thread;
+    /// results land via `music_told`. The full error goes to the
+    /// log; the status line carries it whole too (the page wraps
+    /// it), with a plain timeout message where that is the cause.
     fn music_search(&mut self, query: &str) {
         let servers = self.servers.clone();
         let query = query.to_string();
         let (tx, rx) = std::sync::mpsc::channel();
         self.music_rx = Some(rx);
         std::thread::spawn(move || {
-            let agent = skyward_net::http::agent(servers);
+            let agent = skyward_net::http::agent_timed(
+                servers,
+                Duration::from_secs(8),
+                Duration::from_secs(10),
+            );
             let msg = match skyward_net::music::search(&agent, &query) {
                 Ok(found) => {
+                    let source = found
+                        .first()
+                        .map(|s| s.source.label())
+                        .unwrap_or("酷我");
                     let songs: Vec<MusicSong> = found
                         .into_iter()
                         .map(|s| MusicSong {
                             name: if s.artist.is_empty() {
-                                s.title
+                                s.title.clone()
                             } else {
                                 format!("{} - {}", s.title, s.artist)
                             },
-                            path: s.url,
+                            path: s.path(),
                             dur_sec: s.dur_sec,
                         })
                         .collect();
                     let status = if songs.is_empty() {
-                        "没搜到，换个关键词（英文风格词效果好）".to_string()
+                        "没搜到，换个关键词（歌名/歌手）".to_string()
                     } else {
                         format!(
-                            "{} 首 · Openverse/Jamendo CC 免费音乐，点播在线流",
-                            songs.len()
+                            "{} 首 · {}在线音乐，点播在线流（试听版会自动跳过）",
+                            songs.len(),
+                            source
                         )
                     };
                     MusicMsg::Search(songs, status)
                 }
-                Err(e) => MusicMsg::Search(
-                    Vec::new(),
-                    format!("搜索失败：{e:#}（检查 WiFi 是否已连）"),
-                ),
+                Err(e) => {
+                    let full = format!("{e:#}");
+                    let _ = skyward_sys::kmsg(&format!(
+                        "music: search {query:?} failed: {full}"
+                    ));
+                    let lower = full.to_lowercase();
+                    let status = if lower.contains("timeout")
+                        || lower.contains("timed out")
+                    {
+                        format!(
+                            "搜索超时：源站没在时限内回答（检查 WiFi 是否已连、网络是否通畅），再试一次。详情：{full}"
+                        )
+                    } else {
+                        format!("搜索失败：{full}（检查 WiFi 是否已连）")
+                    };
+                    MusicMsg::Search(Vec::new(), status)
+                }
             };
             let _ = tx.send(msg);
         });
@@ -3496,8 +3632,14 @@ impl Pages<'_> {
     /// Reap the player when the song ends on its own, so the
     /// controls stop claiming it is playing.
     fn music_told(&mut self) {
-        if let Some(rx) = self.music_rx.as_ref() {
-            while let Ok(msg) = rx.try_recv() {
+        // Collected first: handling PlayFile starts the player,
+        // which borrows self mutably.
+        let msgs: Vec<MusicMsg> = match self.music_rx.as_ref() {
+            Some(rx) => rx.try_iter().collect(),
+            None => Vec::new(),
+        };
+        {
+            for msg in msgs {
                 match msg {
                     MusicMsg::Search(songs, status) => {
                         self.app.set_music_online(songs, status)
@@ -3507,6 +3649,11 @@ impl Pages<'_> {
                             self.app.music_online_songs(),
                             status,
                         )
+                    }
+                    MusicMsg::PlayFile { file, song } => {
+                        self.music_dur = song.dur_sec;
+                        self.app.music_now_playing(song);
+                        self.music_play_file(&file, 0);
                     }
                 }
             }

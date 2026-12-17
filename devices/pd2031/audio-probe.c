@@ -1,4 +1,12 @@
-/* media10 audio probe (vivo PD2031 recovery, extra-web).
+/* media36: HAL route bring-up on explicit play (see the
+ * media36 section below hal_dlopen): vendor HAL service +
+ * audioserver spawned with a fixed LD_LIBRARY_PATH, legacy
+ * audio.primary stream held by a hal-route helper while FEs
+ * are swept for a consuming mmap ring (held/standby/closed).
+ * HAL write() is never called (pcm_writei kernel panic).
+ * Online music moved Openverse -> Kuwo/Kugou (skyward-net).
+ *
+ * media10 audio probe (vivo PD2031 recovery, extra-web).
  * Media9 device evidence (run_1_dbw4.log): ko_candidates=0,
  * card_after=0, hal_alive=0. Platform: sound (mediatek,mt6853-
  * mt6359-sound) driver=NONE, snd_audio_dsp driver=NONE,
@@ -85,6 +93,7 @@
  *            through the same mmap path; SIGTERM stops, SIGSTOP/
  *            SIGCONT pause/resume from the UI.
  *            WPE_AUDIO_PROBE_HAL=0    skip HAL service spawn
+ *            WPE_AUDIO_HAL_ROUTE=0    skip legacy HAL route helper
  *            WPE_AUDIO_PROBE_ROUTE=0  skip mixer route writes
  *            WPE_AUDIO_PROBE_INIT=0   skip fw staging/bind/insmod
  *            WPE_AUDIO_PROBE_INSMOD=0 skip insmod only
@@ -2472,12 +2481,18 @@ static int mmap_out_open(struct mmap_out *o, int card, unsigned dev,
                                   PCM_OUT, &bcfg);
             if (o->backend && pcm_is_ready(o->backend)) {
                 o->backend_dev = bdev;
+                errno = 0;
                 int prc = pcm_prepare(o->backend);
+                int perr = errno;
+                errno = 0;
                 int lrc = pcm_link(o->pcm, o->backend);
+                int lerr = errno;
                 o->linked = lrc == 0;
-                logf_("backend hostless dev%d prepare=%d link=%d "
-                      "err='%s' (start deferred to first commit)",
-                      bdev, prc, lrc, pcm_get_error(o->backend));
+                logf_("backend hostless dev%d prepare=%d (errno=%d %s) "
+                      "link=%d (errno=%d %s) err='%s' "
+                      "(start deferred to first commit)",
+                      bdev, prc, perr, strerror(perr), lrc, lerr,
+                      strerror(lerr), pcm_get_error(o->backend));
             } else {
                 logf_("backend hostless dev%d NOT READY: %s", bdev,
                       o->backend ? pcm_get_error(o->backend) : "NULL");
@@ -2774,7 +2789,590 @@ static void tfa_bind_retry(void) {
     ap_closedir(d);
 }
 
+/* ---- media36: HAL route bring-up --------------------------------
+ * media35 log verdict: manual mixer route writes all rc=0, yet
+ * NO Playback FE (dev0..9) consumed a ring, backend hostless
+ * link=-1, FE start EBADFD, ADSP disabled, audioserver and the
+ * vendor audio HAL service not running, and dlopen of
+ * audio.primary.mt6853.so / audio@5.0-impl failed only on the
+ * library search path (libaudioutils.so, libfmq.so live under
+ * /mnt/system/system/lib64, which the recovery ld.config
+ * default namespace -- /system, /product, /vendor -- never
+ * searches). So the missing piece is plausibly the HAL's own
+ * init: ADSP/audio_ipi setup, SmartPA parameter load and the
+ * DAPM route audio.primary applies when a stream opens, none
+ * of which mixer writes replicate.
+ *
+ * media36 therefore, on explicit play only (never at boot, no
+ * beep): (1) spawns vendor.audio-hal-2-0 and audioserver with
+ * an LD_LIBRARY_PATH covering the mounted system/system_ext/
+ * product/vendor lib dirs for their ELF class plus any APEX
+ * lib dirs, logging alive/dead + log tail; (2) re-execs itself
+ * as `hal-route` with the 64-bit path so dlopen can resolve
+ * audio.primary.mt6853.so's dependencies, opens the legacy
+ * HAL device and a speaker output stream (route + ADSP init
+ * applied by the HAL itself), and holds it while the parent
+ * sweeps FEs for a consuming mmap ring; (3) where nothing
+ * consumes with the stream held, standby, then close, sweeping
+ * again after each -- the HAL may hold the very FE we need, or
+ * its init may be the part that persists.
+ *
+ * The HAL stream's write() is NEVER called: MTK HAL writes go
+ * through tinyalsa pcm_writei, whose kernel copy into AFE SRAM
+ * panicked the kernel in media24-28. Samples only ever move
+ * through our own PCM_MMAP ring. For the same reason the
+ * browser bundle's tinyalsasink (nm: U pcm_writei) is disabled
+ * ramdisk-side until the bundle sink is rebuilt on mmap. */
+
+static void hal_libpath(int elf_class, char *out, size_t sz) {
+    static const char *const dirs64[] = {
+        "/vendor/lib64/hw", "/vendor/lib64",
+        "/mnt/system/system/lib64", "/mnt/system/system_ext/lib64",
+        "/system_ext/lib64", "/mnt/product/lib64", "/product/lib64",
+        "/odm/lib64", "/system/lib64", NULL
+    };
+    static const char *const dirs32[] = {
+        "/vendor/lib/hw", "/vendor/lib",
+        "/mnt/system/system/lib", "/mnt/system/system_ext/lib",
+        "/system_ext/lib", "/mnt/product/lib", "/product/lib",
+        "/odm/lib", "/system/lib", NULL
+    };
+    const char *const *dirs = elf_class == 1 ? dirs32 : dirs64;
+    out[0] = 0;
+    for (int i = 0; dirs[i]; i++) {
+        struct stat st;
+        if (stat(dirs[i], &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+        if (out[0]) strncat(out, ":", sz - strlen(out) - 1);
+        strncat(out, dirs[i], sz - strlen(out) - 1);
+    }
+    /* APEX bundles the runtime mounted (vndk, runtime): their
+     * lib dirs hold libfmq/libbinder kin for some builds. */
+    ap_dir *d = ap_opendir("/apex");
+    if (d) {
+        struct dirent *e;
+        while ((e = ap_readdir(d)) != NULL) {
+            if (e->d_name[0] == '.') continue;
+            char p[512];
+            snprintf(p, sizeof(p), "/apex/%s/%s", e->d_name,
+                     elf_class == 1 ? "lib" : "lib64");
+            struct stat st;
+            if (stat(p, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+            if (out[0]) strncat(out, ":", sz - strlen(out) - 1);
+            strncat(out, p, sz - strlen(out) - 1);
+        }
+        ap_closedir(d);
+    }
+}
+
+/* Where the libraries the HAL chain was seen to miss actually
+ * live, so a link failure names its missing piece. */
+static void hal_lib_inventory(int elf_class) {
+    static const char *const want[] = {
+        "libaudioutils.so", "libfmq.so",
+        "android.hardware.bluetooth.audio@2.0.so",
+        "android.hardware.audio@5.0.so",
+        "android.hardware.audio@5.0-impl.so",
+        "libhidlbase.so", "libbinder.so", "libaudioclient.so",
+        NULL
+    };
+    char path[4096];
+    hal_libpath(elf_class, path, sizeof(path));
+    logf_("hal libpath elf_class=%d %s", elf_class, path);
+    for (int w = 0; want[w]; w++) {
+        char copy[4096];
+        snprintf(copy, sizeof(copy), "%s", path);
+        int found = 0;
+        for (char *dir = strtok(copy, ":"); dir && !found;
+             dir = strtok(NULL, ":")) {
+            char p[1024];
+            snprintf(p, sizeof(p), "%s/%s", dir, want[w]);
+            if (exists_path(p)) {
+                logf_("hal lib %s at %s", want[w], p);
+                found = 1;
+            }
+        }
+        if (!found)
+            logf_("hal lib %s NOT FOUND on libpath (elf_class=%d)",
+                  want[w], elf_class);
+    }
+}
+
+static int process_running(const char *needle);
+
+/* Spawn a stock audio daemon (HAL service / audioserver) with
+ * the fixed library path, left running. Returns 1 where it is
+ * still alive after the settle wait. */
+static int spawn_audio_daemon(const char *label, const char *path,
+                              const char *logpath) {
+    if (process_running(path)) {
+        logf_("%s already running (%s)", label, path);
+        return 1;
+    }
+    int machine = 0;
+    int cls = elf_class(path, &machine);
+    char libpath[4096];
+    hal_libpath(cls, libpath, sizeof(libpath));
+    hal_lib_inventory(cls);
+    logf_("%s spawn path=%s elf_class=%d machine=%d LD_LIBRARY_PATH=%s",
+          label, path, cls, machine, libpath);
+    /* Stock rc post-fs-data dirs the audio stack expects;
+     * best-effort where /data is not decrypted yet. */
+    static const char *const mkdirs[] = {
+        "/data/vendor", "/data/vendor/audiohal",
+        "/data/vendor/audiohal/audio_dump", "/data/misc/audioserver",
+        "/data/misc/media", NULL
+    };
+    for (int i = 0; mkdirs[i]; i++)
+        if (mkdir(mkdirs[i], 0777) != 0 && errno != EEXIST)
+            logf_("%s mkdir %s FAILED errno=%d %s", label, mkdirs[i],
+                  errno, strerror(errno));
+    pid_t pid = fork();
+    if (pid < 0) {
+        logf_("%s spawn fork FAILED %s", label, strerror(errno));
+        return 0;
+    }
+    if (pid == 0) {
+        setsid();
+        unsetenv("LD_PRELOAD");
+        unsetenv("WPE_LOG_SHIM");
+        unsetenv("WPE_EGL_SHIM");
+        setenv("LD_LIBRARY_PATH", libpath, 1);
+        setenv("PATH", "/vendor/bin:/system/bin:/system/xbin", 1);
+        setenv("ANDROID_DATA", "/data", 1);
+        setenv("ANDROID_ROOT", "/system", 1);
+        int lfd = open(logpath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (lfd >= 0) {
+            dup2(lfd, 1); dup2(lfd, 2);
+            if (lfd > 2) close(lfd);
+        }
+        execl(path, path, (char *)NULL);
+        fprintf(stderr, "audio-probe: %s execl %s FAILED errno=%d %s\n",
+                label, path, errno, strerror(errno));
+        fflush(stderr);
+        _exit(127);
+    }
+    logf_("%s spawn pid=%d", label, (int)pid);
+    for (int i = 0; i < 20; i++) {
+        usleep(100000);
+        int st; pid_t w = waitpid(pid, &st, WNOHANG);
+        if (w == pid) {
+            logf_("%s pid=%d exited status=%d sig=%d after %d ms",
+                  label, (int)pid, WIFEXITED(st) ? WEXITSTATUS(st) : -1,
+                  WIFSIGNALED(st) ? WTERMSIG(st) : 0, (i + 1) * 100);
+            dump_file(logpath, 30);
+            return 0;
+        }
+    }
+    int alive = process_running(path);
+    logf_("%s pid=%d alive after 2000 ms proc-scan=%d (left running)",
+          label, (int)pid, alive);
+    dump_file(logpath, 30);
+    return alive;
+}
+
+static int g_audioserver_alive = -1;
+
+static void audioserver_spawn(void) {
+    if (g_audioserver_alive >= 0) return;
+    static const char *const paths[] = {
+        "/mnt/system/system/bin/audioserver",
+        "/system/bin/audioserver", NULL
+    };
+    for (int i = 0; paths[i]; i++) {
+        if (!exists_path(paths[i])) continue;
+        g_audioserver_alive = spawn_audio_daemon(
+            "audioserver", paths[i], "/tmp/audioserver.log");
+        return;
+    }
+    logf_("audioserver: no binary at /mnt/system/system/bin or "
+          "/system/bin -- HAL route must stand alone");
+    g_audioserver_alive = 0;
+}
+
+/* Legacy audio HAL ABI (hardware/audio.h, API 3.0 prefix).
+ * Only the fields called are named; the layout is the ABI. */
+struct hal_hw_module;
+struct hal_hw_device {
+    uint32_t tag;
+    uint32_t version;
+    struct hal_hw_module *module;
+    uint32_t reserved[12];
+    int (*close)(struct hal_hw_device *dev);
+};
+struct hal_hw_module_methods {
+    int (*open)(const struct hal_hw_module *mod, const char *name,
+                struct hal_hw_device **dev);
+};
+struct hal_hw_module {
+    uint32_t tag;
+    uint16_t module_api_version;
+    uint16_t hal_api_version;
+    const char *id, *name, *author;
+    struct hal_hw_module_methods *methods;
+    void *dso;
+    uint32_t reserved[32 - 7];
+};
+struct hal_audio_config {
+    uint32_t sample_rate;
+    uint32_t channel_mask;
+    int32_t format;
+    unsigned char offload_info[96];
+    uint32_t frame_count;
+    unsigned char rest[64];
+};
+struct hal_audio_stream {
+    uint32_t (*get_sample_rate)(void *stream);
+    int (*set_sample_rate)(void *stream, uint32_t rate);
+    size_t (*get_buffer_size)(void *stream);
+    uint32_t (*get_channels)(void *stream);
+    int (*get_format)(void *stream);
+    int (*set_format)(void *stream, int format);
+    int (*standby)(void *stream);
+    int (*dump)(void *stream, int fd);
+    uint32_t (*get_device)(void *stream);
+    int (*set_parameters)(void *stream, const char *kv);
+    char *(*get_parameters)(void *stream, const char *keys);
+    int (*add_audio_effect)(void *stream, void *effect);
+    int (*remove_audio_effect)(void *stream, void *effect);
+};
+struct hal_audio_stream_out {
+    struct hal_audio_stream common;
+    uint32_t (*get_latency)(void *out);
+    int (*set_volume)(void *out, float left, float right);
+    /* write() follows and is NEVER called (pcm_writei panic). */
+};
+struct hal_audio_hw_device {
+    struct hal_hw_device common;
+    uint32_t supported_devices;
+    int (*init_check)(struct hal_audio_hw_device *dev);
+    int (*set_voice_volume)(struct hal_audio_hw_device *dev, float v);
+    int (*set_master_volume)(struct hal_audio_hw_device *dev, float v);
+    int (*get_master_volume)(struct hal_audio_hw_device *dev, float *v);
+    int (*set_mode)(struct hal_audio_hw_device *dev, int mode);
+    int (*set_mic_mute)(struct hal_audio_hw_device *dev, int state);
+    int (*get_mic_mute)(struct hal_audio_hw_device *dev, int *state);
+    int (*set_parameters)(struct hal_audio_hw_device *dev,
+                          const char *kv);
+    char *(*get_parameters)(struct hal_audio_hw_device *dev,
+                            const char *keys);
+    size_t (*get_input_buffer_size)(struct hal_audio_hw_device *dev,
+                                    const struct hal_audio_config *cfg);
+    int (*open_output_stream)(struct hal_audio_hw_device *dev,
+                              int handle, uint32_t devices, int flags,
+                              struct hal_audio_config *cfg,
+                              struct hal_audio_stream_out **out,
+                              const char *address);
+    void (*close_output_stream)(struct hal_audio_hw_device *dev,
+                                struct hal_audio_stream_out *out);
+};
+
+#define HAL_ROUTE_READY "/tmp/skyward-hal-route.ready"
+#define HAL_ROUTE_CMD "/tmp/skyward-hal-route.cmd"
+
+static void hal_route_ready_write(const char *phase) {
+    FILE *f = fopen(HAL_ROUTE_READY, "w");
+    if (!f) return;
+    fprintf(f, "%s pid=%d\n", phase, (int)getpid());
+    fclose(f);
+}
+
+static struct hal_audio_hw_device *g_hal_dev;
+static struct hal_audio_stream_out *g_hal_out;
+static volatile sig_atomic_t g_hal_route_stop;
+static void hal_route_stop_handler(int sig) {
+    (void)sig;
+    g_hal_route_stop = 1;
+}
+
+/* `audio-probe hal-route`: dlopen audio.primary with the fixed
+ * libpath already in our environment (parent re-exec), open
+ * device + speaker stream, hold the route, obey standby/close
+ * commands from the parent via the cmd file. */
+static int hal_route_child(void) {
+    signal(SIGTERM, hal_route_stop_handler);
+    signal(SIGINT, hal_route_stop_handler);
+    logf_("hal-route start pid=%d LD_LIBRARY_PATH=%s", (int)getpid(),
+          getenv("LD_LIBRARY_PATH") ?: "");
+    static const char *const dirs[] = {
+        "/vendor/lib64/hw", "/vendor/lib/hw", NULL
+    };
+    char so[1024] = {0};
+    for (int di = 0; dirs[di] && !so[0]; di++) {
+        ap_dir *d = ap_opendir(dirs[di]);
+        if (!d) continue;
+        struct dirent *e;
+        while ((e = ap_readdir(d)) != NULL) {
+            if (name_has(e->d_name, "audio.primary.") &&
+                strstr(e->d_name, ".so")) {
+                snprintf(so, sizeof(so), "%s/%s", dirs[di], e->d_name);
+                break;
+            }
+        }
+        ap_closedir(d);
+    }
+    if (!so[0]) {
+        logf_("hal-route: no audio.primary.*.so in /vendor/lib64/hw");
+        hal_route_ready_write("failed no-audio.primary");
+        return 3;
+    }
+    dlerror();
+    void *h = dlopen(so, RTLD_NOW | RTLD_LOCAL);
+    logf_("hal-route dlopen %s -> %p %s", so, h,
+          h ? "" : (dlerror() ?: "?"));
+    if (!h) {
+        hal_route_ready_write("failed dlopen");
+        return 3;
+    }
+    struct hal_hw_module *mod =
+        (struct hal_hw_module *)dlsym(h, "HMI");
+    logf_("hal-route HMI=%p id=%s name=%s module_api=0x%x", (void *)mod,
+          mod ? mod->id : "?", mod ? mod->name : "?",
+          mod ? mod->module_api_version : 0);
+    if (!mod || !mod->methods || !mod->methods->open) {
+        hal_route_ready_write("failed no-HMI-open");
+        return 3;
+    }
+    struct hal_hw_device *raw = NULL;
+    int rc = mod->methods->open(mod, "audio_hw_if", &raw);
+    logf_("hal-route module open audio_hw_if rc=%d dev=%p", rc,
+          (void *)raw);
+    if (rc != 0 || !raw) {
+        hal_route_ready_write("failed module-open");
+        return 3;
+    }
+    g_hal_dev = (struct hal_audio_hw_device *)raw;
+    logf_("hal-route dev version=0x%x supported_devices=0x%x",
+          raw->version, g_hal_dev->supported_devices);
+    if (g_hal_dev->init_check)
+        logf_("hal-route init_check rc=%d",
+              g_hal_dev->init_check(g_hal_dev));
+    if (g_hal_dev->set_mode)
+        logf_("hal-route set_mode(NORMAL) rc=%d",
+              g_hal_dev->set_mode(g_hal_dev, 0));
+    if (g_hal_dev->set_master_volume)
+        logf_("hal-route set_master_volume(1.0) rc=%d",
+              g_hal_dev->set_master_volume(g_hal_dev, 1.0f));
+    struct hal_audio_config cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.sample_rate = 48000;
+    cfg.channel_mask = 0x3; /* AUDIO_CHANNEL_OUT_STEREO */
+    cfg.format = 0x1;       /* AUDIO_FORMAT_PCM_16_BIT */
+    /* AUDIO_DEVICE_OUT_SPEAKER=0x2, AUDIO_OUTPUT_FLAG_PRIMARY=0x1 */
+    rc = g_hal_dev->open_output_stream(g_hal_dev, 1, 0x2, 0x1, &cfg,
+                                       &g_hal_out, NULL);
+    logf_("hal-route open_output_stream speaker 48k stereo rc=%d "
+          "out=%p cfg.rate=%u mask=0x%x fmt=%d frame_count=%u",
+          rc, (void *)g_hal_out, cfg.sample_rate, cfg.channel_mask,
+          cfg.format, cfg.frame_count);
+    if (rc != 0 || !g_hal_out) {
+        hal_route_ready_write("failed open-output-stream");
+        if (raw->close) raw->close(raw);
+        return 3;
+    }
+    if (g_hal_out->common.set_parameters)
+        logf_("hal-route stream set_parameters routing=2 rc=%d",
+              g_hal_out->common.set_parameters(g_hal_out, "routing=2"));
+    if (g_hal_out->set_volume)
+        logf_("hal-route stream set_volume(1,1) rc=%d",
+              g_hal_out->set_volume(g_hal_out, 1.0f, 1.0f));
+    if (g_hal_out->common.get_sample_rate)
+        logf_("hal-route stream rate=%u channels=0x%x buffer=%zu "
+              "latency=%u device=0x%x",
+              g_hal_out->common.get_sample_rate(g_hal_out),
+              g_hal_out->common.get_channels
+                  ? g_hal_out->common.get_channels(g_hal_out) : 0,
+              g_hal_out->common.get_buffer_size
+                  ? g_hal_out->common.get_buffer_size(g_hal_out) : 0,
+              g_hal_out->get_latency
+                  ? g_hal_out->get_latency(g_hal_out) : 0,
+              g_hal_out->common.get_device
+                  ? g_hal_out->common.get_device(g_hal_out) : 0);
+    logf_("hal-route stream open, route held; write() never called");
+    hal_route_ready_write("stream-open");
+    char last_cmd[64] = {0};
+    while (!g_hal_route_stop) {
+        char cmd[64] = {0};
+        if (read_first_line(HAL_ROUTE_CMD, cmd, sizeof(cmd)) == 0 &&
+            cmd[0] && strcmp(cmd, last_cmd) != 0) {
+            snprintf(last_cmd, sizeof(last_cmd), "%s", cmd);
+            if (!strcmp(cmd, "standby") && g_hal_out) {
+                int src = g_hal_out->common.standby
+                              ? g_hal_out->common.standby(g_hal_out)
+                              : -1;
+                logf_("hal-route standby rc=%d", src);
+                char phase[64];
+                snprintf(phase, sizeof(phase), "standby rc=%d", src);
+                hal_route_ready_write(phase);
+            } else if (!strcmp(cmd, "close") && g_hal_out) {
+                g_hal_dev->close_output_stream(g_hal_dev, g_hal_out);
+                g_hal_out = NULL;
+                logf_("hal-route stream closed, device held");
+                hal_route_ready_write("stream-closed");
+            } else if (!strcmp(cmd, "exit")) {
+                break;
+            }
+        }
+        usleep(50000);
+    }
+    if (g_hal_out) {
+        g_hal_dev->close_output_stream(g_hal_dev, g_hal_out);
+        g_hal_out = NULL;
+    }
+    if (raw->close) logf_("hal-route device close rc=%d", raw->close(raw));
+    hal_route_ready_write("exited");
+    logf_("hal-route done");
+    return 0;
+}
+
+/* Parent side: start the hal-route helper (re-exec self with
+ * the 64-bit libpath), wait for its ready phase. Returns the
+ * helper pid, or -1 where the HAL route could not be raised;
+ * `phase` receives the ready line either way for the verdict. */
+static pid_t hal_route_begin(char *phase, size_t phase_sz) {
+    snprintf(phase, phase_sz, "not-started");
+    if (env_off("WPE_AUDIO_HAL_ROUTE")) {
+        logf_("hal-route skipped (WPE_AUDIO_HAL_ROUTE=0)");
+        snprintf(phase, phase_sz, "skipped-env");
+        return -1;
+    }
+    /* A helper orphaned by an earlier killed play still holds
+     * the route (and the FE); end it before starting ours. */
+    char old[128] = {0};
+    if (read_first_line(HAL_ROUTE_READY, old, sizeof(old)) == 0) {
+        char *p = strstr(old, "pid=");
+        if (p) {
+            int oldpid = atoi(p + 4);
+            if (oldpid > 1 && kill(oldpid, 0) == 0) {
+                logf_("hal-route ending orphan helper pid=%d (%s)",
+                      oldpid, old);
+                kill(oldpid, SIGTERM);
+                usleep(300000);
+            }
+        }
+    }
+    unlink(HAL_ROUTE_READY);
+    unlink(HAL_ROUTE_CMD);
+    char libpath[4096];
+    hal_libpath(2, libpath, sizeof(libpath));
+    pid_t pid = fork();
+    if (pid < 0) {
+        logf_("hal-route fork FAILED %s", strerror(errno));
+        snprintf(phase, phase_sz, "fork-failed");
+        return -1;
+    }
+    if (pid == 0) {
+        setsid();
+        unsetenv("LD_PRELOAD");
+        setenv("LD_LIBRARY_PATH", libpath, 1);
+        execl("/proc/self/exe", "audio-probe", "hal-route",
+              (char *)NULL);
+        fprintf(stderr, "audio-probe: hal-route execl FAILED %s\n",
+                strerror(errno));
+        fflush(stderr);
+        _exit(127);
+    }
+    logf_("hal-route helper pid=%d", (int)pid);
+    for (int i = 0; i < 120; i++) {
+        char line[128] = {0};
+        if (read_first_line(HAL_ROUTE_READY, line, sizeof(line)) == 0 &&
+            line[0]) {
+            snprintf(phase, phase_sz, "%s", line);
+            logf_("hal-route ready: %s (after %d ms)", line, i * 50);
+            if (name_has(line, "stream-open")) return pid;
+            /* failed ...: helper is exiting; reap it. */
+            int st;
+            waitpid(pid, &st, 0);
+            return -1;
+        }
+        int st;
+        if (waitpid(pid, &st, WNOHANG) == pid) {
+            snprintf(phase, phase_sz, "helper-exited status=%d sig=%d",
+                     WIFEXITED(st) ? WEXITSTATUS(st) : -1,
+                     WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+            logf_("hal-route %s", phase);
+            return -1;
+        }
+        usleep(50000);
+    }
+    snprintf(phase, phase_sz, "helper-timeout");
+    logf_("hal-route helper did not report in 6 s; killing it");
+    kill(pid, SIGTERM);
+    return -1;
+}
+
+static void hal_route_cmd(pid_t pid, const char *cmd) {
+    if (pid <= 0) return;
+    FILE *f = fopen(HAL_ROUTE_CMD, "w");
+    if (!f) {
+        logf_("hal-route cmd %s: cannot write cmd file errno=%d",
+              cmd, errno);
+        return;
+    }
+    fprintf(f, "%s\n", cmd);
+    fclose(f);
+    logf_("hal-route cmd %s sent", cmd);
+    /* Give the helper a moment to act before the next sweep. */
+    for (int i = 0; i < 40; i++) {
+        char line[128] = {0};
+        if (read_first_line(HAL_ROUTE_READY, line, sizeof(line)) == 0 &&
+            (name_has(line, cmd) ||
+             (!strcmp(cmd, "close") && name_has(line, "stream-closed")))) {
+            logf_("hal-route ack: %s", line);
+            return;
+        }
+        usleep(50000);
+    }
+    logf_("hal-route cmd %s not acked in 2 s", cmd);
+}
+
+static void hal_route_end(pid_t pid) {
+    if (pid <= 0) return;
+    kill(pid, SIGTERM);
+    for (int i = 0; i < 20; i++) {
+        int st;
+        if (waitpid(pid, &st, WNOHANG) == pid) {
+            logf_("hal-route helper ended status=%d sig=%d",
+                  WIFEXITED(st) ? WEXITSTATUS(st) : -1,
+                  WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+            return;
+        }
+        usleep(100000);
+    }
+    kill(pid, SIGKILL);
+    int st;
+    waitpid(pid, &st, 0);
+    logf_("hal-route helper SIGKILLed");
+}
+
+/* media36: dlopen in a re-exec'd self with the fixed
+ * LD_LIBRARY_PATH -- bionic reads that variable at linker
+ * init, so setenv in this process would not move the search
+ * path that missed libaudioutils.so/libfmq.so. */
 static void hal_dlopen_child(void) {
+    char libpath[4096];
+    hal_libpath(2, libpath, sizeof(libpath));
+    logf_("hal-dlopen re-exec LD_LIBRARY_PATH=%s", libpath);
+    pid_t pid = fork();
+    if (pid == 0) {
+        unsetenv("LD_PRELOAD");
+        setenv("LD_LIBRARY_PATH", libpath, 1);
+        execl("/proc/self/exe", "audio-probe", "hal-dlopen",
+              (char *)NULL);
+        fprintf(stderr, "audio-probe: hal-dlopen execl FAILED %s\n",
+                strerror(errno));
+        fflush(stderr);
+        _exit(127);
+    }
+    if (pid > 0) {
+        int st;
+        waitpid(pid, &st, 0);
+        logf_("hal-dlopen child status=%d sig=%d",
+              WIFEXITED(st) ? WEXITSTATUS(st) : -1,
+              WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+    }
+}
+
+static void hal_dlopen_mode(void) {
     /* Trimmed vs media8: only the primary HAL + HIDL impl are
      * decisive, and the log budget is needed for kernel evidence. */
     static const char *const want[] = {
@@ -2832,23 +3430,21 @@ static int process_running(const char *needle) {
     return found;
 }
 
-/* Spawn the audio HAL service with a clean environment.
- * Media8 bug: LD_PRELOAD=/data/wpe/out/libwpe_shim.so (64-bit) was
- * forced into this 32-bit executable and the linker refused to start
- * it ("is 64-bit instead of 32-bit", exit 1). The shim only exists
- * to intercept WPE/launcher calls; the HAL needs none of it, so
- * LD_PRELOAD is stripped unconditionally and LD_LIBRARY_PATH is
- * ordered by the service's actual ELF class. Left running if it
- * stays up (it opens no PCM until a stream is created). */
+/* Spawn vendor.audio-hal-2-0 with a clean environment and the
+ * media36 library path. Media8 bug: LD_PRELOAD (64-bit WPE
+ * shim) was forced into this 32-bit executable; spawn_audio_
+ * daemon strips it unconditionally. Left running if it stays
+ * up (it opens no PCM until a stream is created). */
 static void hal_spawn(void) {
     if (g_hal_spawned) { logf_("hal spawn already attempted"); return; }
     if (env_off("WPE_AUDIO_PROBE_HAL")) {
         logf_("hal spawn skipped (env)");
         return;
     }
+    g_hal_spawned = 1;
     if (process_running("android.hardware.audio")) {
         logf_("hal service already running");
-        g_hal_alive = 1; g_hal_spawned = 1;
+        g_hal_alive = 1;
         return;
     }
     ap_dir *d = ap_opendir("/vendor/bin/hw");
@@ -2868,95 +3464,12 @@ static void hal_spawn(void) {
     if (!svc[0]) {
         logf_("hal spawn: no android.hardware.audio*-service in "
               "/vendor/bin/hw");
-        g_hal_spawned = 1;
         return;
     }
-    g_hal_spawned = 1;
     int machine = 0;
     g_hal_elf = elf_class(svc, &machine);
-    const char *inherited = getenv("LD_PRELOAD");
-    logf_("hal spawn path=%s elf_class=%d (%s) machine=%d "
-          "inherited_LD_PRELOAD='%s' -> stripped for HAL", svc, g_hal_elf,
-          g_hal_elf == 1 ? "32-bit" : g_hal_elf == 2 ? "64-bit" : "?",
-          machine, inherited ? inherited : "");
-    /* Stock rc post-fs-data dirs the HAL may expect. */
-    mkdir("/data/vendor", 0777);
-    if (mkdir("/data/vendor/audiohal", 0777) != 0 && errno != EEXIST)
-        logf_("hal mkdir /data/vendor/audiohal FAILED errno=%d %s",
-              errno, strerror(errno));
-    if (mkdir("/data/vendor/audiohal/audio_dump", 0777) != 0 &&
-        errno != EEXIST)
-        logf_("hal mkdir /data/vendor/audiohal/audio_dump FAILED "
-              "errno=%d %s", errno, strerror(errno));
-    /* Media9: HAL died "library android.hardware.bluetooth.audio@
-     * 2.0.so not found" -- an interface lib that may live in
-     * system_ext/product, neither of which was on the path. Log
-     * where it actually is, and cover those dirs. */
-    static const char *const bt_dirs[] = {
-        "/mnt/system/system/lib", "/mnt/system/system/lib64",
-        "/mnt/system/system_ext/lib", "/mnt/system/system_ext/lib64",
-        "/system_ext/lib", "/product/lib", "/mnt/product/lib",
-        "/vendor/lib", "/vendor/lib64", NULL
-    };
-    for (int i = 0; bt_dirs[i]; i++) {
-        char p[1024];
-        snprintf(p, sizeof(p), "%s/android.hardware.bluetooth.audio"
-                 "@2.0.so", bt_dirs[i]);
-        if (exists_path(p))
-            logf_("hal bt-audio-lib found %s", p);
-    }
-    const char *libpath =
-        g_hal_elf == 1
-            ? "/vendor/lib:/vendor/lib/hw:/mnt/system/system/lib:"
-              "/mnt/system/system_ext/lib:/system_ext/lib:"
-              "/product/lib:/mnt/product/lib:/system/lib:/odm/lib"
-            : "/vendor/lib64:/vendor/lib64/hw:"
-              "/mnt/system/system/lib64:/mnt/system/system_ext/lib64:"
-              "/system_ext/lib64:/product/lib64:/mnt/product/lib64:"
-              "/system/lib64:/odm/lib64";
-    logf_("hal LD_LIBRARY_PATH=%s", libpath);
-    pid_t pid = fork();
-    if (pid < 0) {
-        logf_("hal spawn fork FAILED %s", strerror(errno));
-        return;
-    }
-    if (pid == 0) {
-        setsid();
-        unsetenv("LD_PRELOAD");
-        unsetenv("WPE_LOG_SHIM");
-        unsetenv("WPE_EGL_SHIM");
-        setenv("LD_LIBRARY_PATH", libpath, 1);
-        setenv("PATH", "/vendor/bin:/system/bin:/system/xbin", 1);
-        setenv("ANDROID_DATA", "/data", 1);
-        setenv("ANDROID_ROOT", "/system", 1);
-        int lfd = open("/data/wpe/audio-service.log",
-                       O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (lfd >= 0) {
-            dup2(lfd, 1); dup2(lfd, 2);
-            if (lfd > 2) close(lfd);
-        }
-        execl(svc, svc, (char *)NULL);
-        fprintf(stderr, "audio-probe: hal execl %s FAILED errno=%d %s\n",
-                svc, errno, strerror(errno));
-        fflush(stderr);
-        _exit(127);
-    }
-    logf_("hal spawn pid=%d path=%s", (int)pid, svc);
-    for (int i = 0; i < 20; i++) {
-        usleep(100000);
-        int st; pid_t w = waitpid(pid, &st, WNOHANG);
-        if (w == pid) {
-            logf_("hal service pid=%d exited status=%d sig=%d after %d ms",
-                  (int)pid, WIFEXITED(st) ? WEXITSTATUS(st) : -1,
-                  WIFSIGNALED(st) ? WTERMSIG(st) : 0, (i + 1) * 100);
-            dump_file("/data/wpe/audio-service.log", 30);
-            return;
-        }
-    }
-    g_hal_alive = process_running("android.hardware.audio");
-    logf_("hal service pid=%d still alive after 2000 ms, proc-scan=%d "
-          "(left running)", (int)pid, g_hal_alive);
-    dump_file("/data/wpe/audio-service.log", 30);
+    g_hal_alive = spawn_audio_daemon("hal-service", svc,
+                                     "/tmp/audio-service.log");
 }
 
 /* ---- music player mode: audio-probe play <file> ------------------
@@ -3065,7 +3578,8 @@ static void play_pos_write(unsigned pos_sec, unsigned dur_sec) {
     fclose(f);
 }
 
-static int play_file(const char *path, unsigned start_sec) {
+static int play_file(const char *path, unsigned start_sec,
+                     unsigned known_dur_sec) {
     signal(SIGTERM, play_stop_handler);
     signal(SIGINT, play_stop_handler);
     struct decoder d;
@@ -3158,31 +3672,81 @@ static int play_file(const char *path, unsigned start_sec) {
     unsigned devs[16];
     int ndevs = playback_devs(card, devs, 16);
     struct mmap_out out;
-    int opened = 0;
-    /* media35: try each Playback_* FE (dev0..9 = DL1/DL12/DL2..9;
-     * HDMI dev21 and hostless dev22+ cannot be the speaker) and
-     * keep the first whose DMA actually consumes a silent ring.
-     * WPE_AUDIO_PLAY_DEV forces one dev. Worst case ~6 s of
-     * bounded probing on explicit play, with per-dev hw_ptr/
-     * avail evidence, instead of media34's instant exit on dev0. */
+    memset(&out, 0, sizeof(out));
+    /* Duration for the progress bar from the first second: the
+     * UI's known length wins (a streaming cache file's size
+     * cannot say it), then decoder totals, then size/bitrate. */
+    unsigned dur_sec = known_dur_sec;
+    if (!dur_sec && d.total_frames && d.rate)
+        dur_sec = (unsigned)(d.total_frames / d.rate);
+    else if (!dur_sec && d.kind == 3 && d.mp3_bitrate_kbps) {
+        struct stat st;
+        if (stat(path, &st) == 0 && st.st_size > 0 && !d.mp3_streaming)
+            dur_sec = (unsigned)((unsigned long long)st.st_size * 8 /
+                                 (d.mp3_bitrate_kbps * 1000ULL));
+    }
+    play_pos_write(start_sec, dur_sec);
+    logf_("play: dur=%us (known=%u) pos file written before sweep",
+          dur_sec, known_dur_sec);
+
+    /* media36 HAL route: vendor HAL service first, then the
+     * legacy audio.primary stream held open by the hal-route
+     * helper (route/ADSP init applied by the HAL itself), then
+     * audioserver. Sweep FEs in each HAL state -- stream held,
+     * standby, closed -- because which state leaves a consuming
+     * FE is exactly what media35 could not tell us. Samples
+     * still move only through our mmap ring. */
+    hal_spawn();
+    char hal_phase[128];
+    pid_t hal_helper = hal_route_begin(hal_phase, sizeof(hal_phase));
+    audioserver_spawn();
+    logf_("play: hal-service alive=%d audioserver alive=%d "
+          "hal-route phase=%s",
+          g_hal_alive, g_audioserver_alive, hal_phase);
+
     const char *force = getenv("WPE_AUDIO_PLAY_DEV");
-    for (int i = 0; i < ndevs && !opened && !g_play_stop; i++) {
-        if (devs[i] > 9) continue;
-        if (force && devs[i] != (unsigned)atoi(force)) continue;
-        if (mmap_out_open(&out, card, devs[i], 48000, 2) < 0)
-            continue;
-        route_reapply();
-        if (mmap_out_consumes(&out, devs[i] == 0 ? 1500 : 500)) {
-            opened = 1;
-            logf_("play: using dev%u (DMA consumes)", devs[i]);
-        } else {
-            mmap_out_close(&out, 0);
+    int opened = 0;
+    const char *phase_names[3] = {
+        "hal-stream-held", "hal-standby", "hal-stream-closed"
+    };
+    for (int phase = 0; phase < 3 && !opened && !g_play_stop; phase++) {
+        if (phase == 1) {
+            if (hal_helper <= 0) break;
+            hal_route_cmd(hal_helper, "standby");
+        } else if (phase == 2) {
+            if (hal_helper <= 0) break;
+            hal_route_cmd(hal_helper, "close");
         }
+        /* media35 sweep, kept: each Playback_* FE (dev0..9;
+         * HDMI/hostless cannot be the speaker), first whose DMA
+         * consumes a silent ring wins. WPE_AUDIO_PLAY_DEV
+         * forces one dev. */
+        for (int i = 0; i < ndevs && !opened && !g_play_stop; i++) {
+            if (devs[i] > 9) continue;
+            if (force && devs[i] != (unsigned)atoi(force)) continue;
+            if (mmap_out_open(&out, card, devs[i], 48000, 2) < 0)
+                continue;
+            route_reapply();
+            if (mmap_out_consumes(&out, devs[i] == 0 ? 900 : 350)) {
+                opened = 1;
+                logf_("play: using dev%u (DMA consumes) phase=%s",
+                      devs[i], phase_names[phase]);
+            } else {
+                mmap_out_close(&out, 0);
+            }
+        }
+        logf_("play: sweep phase=%s opened=%d", phase_names[phase],
+              opened);
     }
     if (!opened) {
-        logf_("play: NO Playback FE consumed a ring -- DAPM/"
-              "backend path dead on every dev; next step is HAL "
-              "route (audio.primary) then mmap, not more guessing");
+        logf_("play: VERDICT no FE consumed in any HAL state "
+              "(hal-service alive=%d audioserver alive=%d "
+              "hal-route=%s) -- if hal-route never opened, the "
+              "missing lib/service is named above; if it opened "
+              "and still nothing consumed, the blocker is below "
+              "the HAL (ADSP/DAPM kernel state), not route writes",
+              g_hal_alive, g_audioserver_alive, hal_phase);
+        hal_route_end(hal_helper);
         return 3;
     }
 
@@ -3195,16 +3759,6 @@ static int play_file(const char *path, unsigned start_sec) {
     short last_l = 0, last_r = 0;
     int eof = 0;
     long long t0 = now_ms(), last_log = t0, last_pos = 0;
-    unsigned dur_sec = 0;
-    if (d.total_frames && d.rate)
-        dur_sec = (unsigned)(d.total_frames / d.rate);
-    else if (d.kind == 3 && d.mp3_bitrate_kbps) {
-        struct stat st;
-        if (stat(path, &st) == 0 && st.st_size > 0)
-            dur_sec = (unsigned)((unsigned long long)st.st_size * 8 /
-                                 (d.mp3_bitrate_kbps * 1000ULL));
-    }
-    play_pos_write(start_sec, dur_sec);
     while (!g_play_stop) {
         unsigned produced = 0;
         while (produced < 4096 && !g_play_stop) {
@@ -3265,6 +3819,7 @@ static int play_file(const char *path, unsigned start_sec) {
           out.frames_written, out.frames_written / 48000.0,
           (int)g_play_stop, now_ms() - t0);
     mmap_out_close(&out, 1);
+    hal_route_end(hal_helper);
     if (d.kind == 1) drwav_uninit(&d.wav);
     if (d.kind == 2) drflac_close(d.flac);
     if (d.mp3_file) fclose(d.mp3_file);
@@ -3275,7 +3830,14 @@ static int play_file(const char *path, unsigned start_sec) {
 int main(int argc, char **argv) {
     if (argc >= 3 && !strcmp(argv[1], "play"))
         return play_file(argv[2],
-                         argc >= 4 ? (unsigned)atoi(argv[3]) : 0);
+                         argc >= 4 ? (unsigned)atoi(argv[3]) : 0,
+                         argc >= 5 ? (unsigned)atoi(argv[4]) : 0);
+    if (argc >= 2 && !strcmp(argv[1], "hal-route"))
+        return hal_route_child();
+    if (argc >= 2 && !strcmp(argv[1], "hal-dlopen")) {
+        hal_dlopen_mode();
+        return 0;
+    }
     g_t0 = now_ms();
     alarm(25); /* backstop; launcher kills at 15 s, phases self-bound */
     logf_("start pid=%d uid=%d sine=%d hal=%d route=%d init=%d "

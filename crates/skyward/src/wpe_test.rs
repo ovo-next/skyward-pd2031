@@ -1570,6 +1570,15 @@ pub fn browser_env(root: &Path) -> Result<Vec<(String, String)>> {
     // wants netd, which recovery has not got) and the bundle's
     // CA store for TLS.
     env.push(("WPE_DNS_SHIM".into(), "1".into()));
+    // media36: the bundle's tinyalsasink calls pcm_writei
+    // (nm-verified), whose kernel copy into AFE SRAM panicked
+    // PD2031 in media24-28. Rank it out of autoaudiosink until
+    // the bundle sink is rebuilt on PCM_MMAP; browser stays
+    // silent rather than risking a kernel panic on video.
+    env.push((
+        "GST_PLUGIN_FEATURE_RANK".into(),
+        "tinyalsasink:0".into(),
+    ));
     env.push(("SSL_CERT_FILE".into(), root.join("etc/ssl/certs/ca-certificates.crt").display().to_string()));
     Ok(env)
 }
