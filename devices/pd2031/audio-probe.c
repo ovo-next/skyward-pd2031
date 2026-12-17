@@ -73,8 +73,8 @@
  * Init writes are gated on a device marker (/vendor/etc present) so
  * qemu/host smoke runs can never touch host sysfs.
  *
- * Env gates: WPE_AUDIO_PROBE_SINE=0   skip the audible sine (DEFAULT
- *            ON since media31 via PCM_MMAP in this forked child:
+ * Env gates: WPE_AUDIO_PROBE_SINE=1   audible sine (DEFAULT OFF
+ *            since media34, ovo: no boot beep; via PCM_MMAP:
  *            user-space volatile stores into the mapping can at
  *            worst SIGBUS this child. pcm_writei is NEVER used:
  *            2026-12-15 ramoops proved its kernel copy_from_user
@@ -133,6 +133,10 @@ static void logf_(const char *fmt, ...) {
 static int env_off(const char *name) {
     const char *v = getenv(name);
     return v && (!strcmp(v, "0") || !strcasecmp(v, "off"));
+}
+static int env_on(const char *name) {
+    const char *v = getenv(name);
+    return v && (!strcmp(v, "1") || !strcasecmp(v, "on"));
 }
 /* Result files: /data/wpe when the bundle dir exists (browser run),
  * else /tmp (ramdisk run from Skyward before decrypt). */
@@ -2221,7 +2225,10 @@ static void mixer_dump_and_route(void) {
         enum mixer_ctl_type type = mixer_ctl_get_type(ctl);
         unsigned nv = mixer_ctl_get_num_values(ctl);
         int v0 = nv ? mixer_ctl_get_value(ctl, 0) : -1;
-        if (type == MIXER_CTL_TYPE_ENUM) {
+        if (!env_on("WPE_AUDIO_PROBE_VERBOSE")) {
+            /* media34: 495 ctl lines to kmsg every boot/play is
+             * log spam + CPU; only route changes are logged. */
+        } else if (type == MIXER_CTL_TYPE_ENUM) {
             char enums[256] = {0};
             for (unsigned k = 0; k < 8; k++) {
                 const char *s = mixer_ctl_get_enum_string(ctl, k);
@@ -2293,7 +2300,39 @@ static void mixer_dump_and_route(void) {
             }
         }
     }
-    if (route) apply_mixer_paths(mx);
+    if (route) {
+        /* media34 explicit speaker path (media33 log: these were
+         * all off/open/0 and DMA never consumed a frame):
+         * DL1 -> I2S3 (MTK_SPK_I2S_OUT_TYPE=3) -> tfa SmartPA. */
+        static const struct { const char *n, *v; } spk[] = {
+            {"SmartPA Switch", "1"}, {"Ext_Speaker_Amp Switch", "1"},
+            {"Vivo MI2S Clock", "ON"},
+            {"HPL Mux", "LoudSPK Playback"},
+            {"HPR Mux", "LoudSPK Playback"},
+            {"ADDA_DL_CH1 DL1_CH1", "1"}, {"ADDA_DL_CH2 DL1_CH2", "1"},
+            {"I2S3_CH1 DL1_CH1", "1"}, {"I2S3_CH2 DL1_CH2", "1"},
+            {"mono mute", "0"}, {NULL, NULL}
+        };
+        for (int i = 0; spk[i].n; i++) {
+            struct mixer_ctl *c = mixer_get_ctl_by_name(mx, spk[i].n);
+            if (!c) { logf_("speaker ctl '%s' ABSENT", spk[i].n); continue; }
+            int rc = mixer_ctl_get_type(c) == MIXER_CTL_TYPE_ENUM
+                ? mixer_ctl_set_enum_by_string(c, spk[i].v)
+                : mixer_ctl_set_value(c, 0, atoi(spk[i].v));
+            logf_("speaker set '%s'=%s rc=%d now=%d", spk[i].n,
+                  spk[i].v, rc, mixer_ctl_get_value(c, 0));
+            if (rc == 0) g_route_set++;
+        }
+        struct mixer_ctl *mv = mixer_get_ctl_by_name(
+            mx, "mono MUSIC_48000 Playback Volume");
+        if (mv) {
+            int hi = mixer_ctl_get_range_max(mv);
+            int rc = mixer_ctl_set_value(mv, 0, hi);
+            logf_("speaker set 'mono MUSIC_48000 Playback Volume'=%d "
+                  "rc=%d", hi, rc);
+        }
+        apply_mixer_paths(mx);
+    }
     mixer_close(mx);
     logf_("mixer route writes ok=%d (route=%d)", g_route_set, route);
 }
@@ -2321,6 +2360,7 @@ static void play_stop_handler(int sig) { (void)sig; g_play_stop = 1; }
 
 struct mmap_out {
     struct pcm *pcm;
+    struct pcm *backend; /* hostless ADDA_DL_I2S_OUT, kept open */
     unsigned channels, rate;
     int started;
     unsigned long long frames_written;
@@ -2353,6 +2393,41 @@ static int mmap_out_open(struct mmap_out *o, int card, unsigned dev,
     }
     logf_("pcm_open mmap card%d dev%u %uHz %uch READY", card, dev,
           rate, channels);
+    /* media34: power the backend DAI. Without the hostless
+     * ADDA_DL_I2S_OUT stream running, DAPM never powers the
+     * DL1->ADDA->I2S3 path and the FE DMA consumes nothing
+     * (media33: ring full, avail=0, 12 s timeout kill). */
+    {
+        FILE *f = fopen("/proc/asound/pcm", "r");
+        char line[256]; int bdev = -1;
+        while (f && fgets(line, sizeof(line), f)) {
+            int c = -1, dv = -1;
+            if (sscanf(line, "%d-%d:", &c, &dv) == 2 && c == card &&
+                strstr(line, "Hostless_ADDA_DL_I2S_OUT"))
+                bdev = dv;
+        }
+        if (f) fclose(f);
+        if (bdev >= 0 && (unsigned)bdev != dev) {
+            struct pcm_config bcfg = cfg;
+            o->backend = pcm_open((unsigned)card, (unsigned)bdev,
+                                  PCM_OUT, &bcfg);
+            if (o->backend && pcm_is_ready(o->backend)) {
+                int prc = pcm_prepare(o->backend);
+                int src = pcm_start(o->backend);
+                logf_("backend hostless dev%d prepare=%d start=%d "
+                      "err='%s'", bdev, prc, src,
+                      pcm_get_error(o->backend));
+            } else {
+                logf_("backend hostless dev%d NOT READY: %s", bdev,
+                      o->backend ? pcm_get_error(o->backend) : "NULL");
+                if (o->backend) pcm_close(o->backend);
+                o->backend = NULL;
+            }
+        } else {
+            logf_("backend hostless ADDA_DL_I2S_OUT not found "
+                  "(bdev=%d)", bdev);
+        }
+    }
     return 0;
 }
 
@@ -2370,16 +2445,21 @@ static long mmap_out_write(struct mmap_out *o, const short *buf,
             return done ? (long)done : -1;
         }
         if (avail == 0) {
-            /* start_threshold auto-starts on commit; manual
-             * pcm_start then EBADFD (media31 log), and prepare
-             * on mere wait timeout kills the stream. Only
-             * re-prepare after a long true stall (XRUN/pause). */
-            o->started = 1;
-            if (pcm_wait(o->pcm, 200) < 0 && ++stalls > 50) {
-                logf_("pcm_wait stall, pcm_prepare err='%s'",
+            /* Ring full, DMA not consuming. Try explicit start
+             * once, then give up after ~3 s instead of hanging
+             * forever (media33: sine child killed at 12 s, music
+             * pids piled up stuck). Pause is SIGSTOP, so this
+             * wall-clock stall cannot fire while paused. */
+            if (stalls == 0) {
+                int src = pcm_start(o->pcm);
+                logf_("avail=0, pcm_start rc=%d err='%s'", src,
                       pcm_get_error(o->pcm));
-                pcm_prepare(o->pcm);
-                o->started = 0; stalls = 0;
+            }
+            pcm_wait(o->pcm, 200);
+            if (++stalls > 15) {
+                logf_("mmap stall abort: DMA not consuming after "
+                      "%llu frames", o->frames_written);
+                return done ? (long)done : -1;
             }
             continue;
         }
@@ -2426,6 +2506,11 @@ static void mmap_out_close(struct mmap_out *o, int drain) {
     pcm_stop(o->pcm);
     pcm_close(o->pcm);
     o->pcm = NULL;
+    if (o->backend) {
+        pcm_stop(o->backend);
+        pcm_close(o->backend);
+        o->backend = NULL;
+    }
 }
 
 /* Playback device list from /proc/asound/pcm, DSP-named skipped. */
@@ -2454,7 +2539,7 @@ static void pcm_child(void) {
     int card = g_pcm_card >= 0 ? g_pcm_card : 0;
     /* Default ON via mmap (see header); =0 skips. This child is
      * forked with a timeout, so even a SIGBUS here is contained. */
-    int sine = !env_off("WPE_AUDIO_PROBE_SINE");
+    int sine = env_on("WPE_AUDIO_PROBE_SINE"); /* default OFF: no boot beep (ovo 2026-12-17) */
     unsigned devs[16];
     int ndevs = playback_devs(card, devs, 16);
     logf_("pcm trying %d playback devs on card%d, first=%u sine=%d",
@@ -2929,7 +3014,7 @@ int main(int argc, char **argv) {
     alarm(25); /* backstop; launcher kills at 15 s, phases self-bound */
     logf_("start pid=%d uid=%d sine=%d hal=%d route=%d init=%d "
           "insmod=%d on_device=%d", (int)getpid(), (int)getuid(),
-          !env_off("WPE_AUDIO_PROBE_SINE"),
+          env_on("WPE_AUDIO_PROBE_SINE"),
           !env_off("WPE_AUDIO_PROBE_HAL"),
           !env_off("WPE_AUDIO_PROBE_ROUTE"),
           !env_off("WPE_AUDIO_PROBE_INIT"),

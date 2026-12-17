@@ -403,7 +403,14 @@ impl Browser {
     /// 12 ms poll is what stops a frame that landed just
     /// after a slot waiting a whole extra poll period.
     pub fn present_due_in_ms(&self, now: u64) -> u64 {
-        if !PRESENT_GRID || self.frame_pending || self.next_present_us == 0 {
+        if !PRESENT_GRID {
+            // media34: 0 here made the UI loop poll every 1 ms for
+            // the whole browser session, spinning a core against
+            // WPE render/readback (presented ~30 fps, recovery
+            // laggy). 4 ms still lands inside a 60 Hz frame.
+            return 4;
+        }
+        if self.frame_pending || self.next_present_us == 0 {
             return 0;
         }
         let now_us = now.saturating_mul(1000);
