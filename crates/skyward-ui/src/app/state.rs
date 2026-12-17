@@ -365,6 +365,16 @@ pub struct State {
     /// Which shelf the player's list looks at: every song, or the albums,
     /// the artists or the folders it keeps them by.
     pub music_filter: MusicFilter,
+    /// The songs the runtime found in the phone's music folders,
+    /// empty until the first scan lands.
+    pub music_songs: Vec<MusicSong>,
+    /// Whether a scan has landed, so the list can tell "none found"
+    /// from "not read yet".
+    pub music_scanned: bool,
+    /// The song playing or paused, by place in `music_songs`.
+    pub music_current: Option<usize>,
+    /// Whether that song is sounding (not paused, not ended).
+    pub music_playing: bool,
     /// Which of the tasks page's three faces the page shows: the processes,
     /// the services or the performance.
     pub tasks_face: TasksFace,
@@ -573,6 +583,10 @@ impl Default for State {
             calc_face: CalcFace::Sum,
             music_face: MusicFace::List,
             music_filter: MusicFilter::All,
+            music_songs: Vec::new(),
+            music_scanned: false,
+            music_current: None,
+            music_playing: false,
             tasks_face: TasksFace::Process,
             perf: skyward_info::perf::Reading::default(),
             store_face: StoreFace::Home,

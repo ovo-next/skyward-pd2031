@@ -784,24 +784,72 @@ pub fn music(cx: &Ctx) -> Frame {
     match cx.state.music_face {
         MusicFace::List => {
             out.extend(music_filters(&mut c, t, f, l, cx.state.music_filter));
-            // What the shelf shown says while there is nothing on it. None of
-            // the four has anything yet: the songs are not read off the phone,
-            // and the shelves are the way in for when they are.
-            let at = MUSIC_FILTERS
-                .iter()
-                .position(|(filter, ..)| *filter == cx.state.music_filter)
-                .unwrap_or(0);
-            let (_, _, empty) = MUSIC_FILTERS[at];
-            c.text_center(
-                &f.body,
-                l.pick(empty),
-                m.w as f32 / 2.0,
-                m.h as f32 / 2.0,
-                m.sub_px,
-                t.pal.subtitle,
-            );
+            if cx.state.music_songs.is_empty() {
+                let at = MUSIC_FILTERS
+                    .iter()
+                    .position(|(filter, ..)| *filter == cx.state.music_filter)
+                    .unwrap_or(0);
+                let (_, _, empty) = MUSIC_FILTERS[at];
+                c.text_center(
+                    &f.body,
+                    l.pick(empty),
+                    m.w as f32 / 2.0,
+                    m.h as f32 / 2.0,
+                    m.sub_px,
+                    t.pal.subtitle,
+                );
+            } else {
+                // The songs found on the phone, one row each; a touch
+                // plays that song. Rows that would fall past the foot
+                // are left for a later scroll pass.
+                let row_h = m.dp(56.0);
+                let mut y = m.dp(190.0);
+                for (at, song) in cx.state.music_songs.iter().enumerate() {
+                    if y + row_h > m.h as f32 - m.dp(24.0) {
+                        break;
+                    }
+                    let current = cx.state.music_current == Some(at);
+                    if current {
+                        c.fill_round_rect(
+                            m.margin,
+                            y,
+                            m.w as f32 - m.margin * 2.0,
+                            row_h,
+                            m.dp(14.0),
+                            t.pal.switch_off,
+                        );
+                    }
+                    icons::glyph(
+                        &mut c,
+                        Icon::Music,
+                        m.margin + m.dp(26.0),
+                        y + row_h / 2.0,
+                        m.dp(22.0),
+                        if current { t.pal.text } else { t.pal.chevron },
+                    );
+                    c.text(
+                        &f.body,
+                        &song.name,
+                        m.margin + m.dp(52.0),
+                        y + row_h / 2.0 + m.dp(6.0),
+                        m.dp(16.0),
+                        t.pal.text,
+                        Some(m.w as f32 - m.margin * 2.0 - m.dp(64.0)),
+                    );
+                    out.push(Hit {
+                        rect: Rect::new(
+                            m.margin,
+                            y,
+                            m.w as f32 - m.margin * 2.0,
+                            row_h,
+                        ),
+                        action: Action::MusicPick(at),
+                    });
+                    y += row_h + m.dp(4.0);
+                }
+            }
         }
-        MusicFace::Play => music_play(&mut c, t, f, l),
+        MusicFace::Play => out.extend(music_play(&mut c, t, f, l, cx.state)),
     }
 
     // No `<` and no large title: an app opened from the desktop leaves it the
@@ -825,7 +873,7 @@ pub fn music(cx: &Ctx) -> Frame {
 /// cover is the player's own mark, the name says as much, and the key is
 /// quiet. The places are laid out all the same: what will fill them is a song
 /// and a sound, not another arrangement.
-fn music_play(c: &mut Canvas, t: &Theme, f: &Fonts, l: Lang) {
+fn music_play(c: &mut Canvas, t: &Theme, f: &Fonts, l: Lang, state: &State) -> Vec<Hit> {
     let m = &t.m;
     let mid = m.w as f32 / 2.0;
     // The cover: a square the width of the page less its margins, standing
@@ -846,10 +894,17 @@ fn music_play(c: &mut Canvas, t: &Theme, f: &Fonts, l: Lang) {
 
     // The name of what is playing and, under it, the act that would start it:
     // the two lines a song's cover carries once there is one.
-    let said = l.pick(texts::music::NOTHING_PLAYING);
+    let current = state
+        .music_current
+        .and_then(|at| state.music_songs.get(at));
+    let said = current
+        .map(|song| song.name.as_str())
+        .unwrap_or_else(|| l.pick(texts::music::NOTHING_PLAYING));
     c.text_center(&f.heading, said, mid, top + cover + m.dp(46.0), m.dp(20.0), t.pal.text);
-    let ask = l.pick(texts::music::PICK_ONE);
-    c.text_center(&f.label, ask, mid, top + cover + m.dp(76.0), m.sub_px, t.pal.subtitle);
+    if current.is_none() {
+        let ask = l.pick(texts::music::PICK_ONE);
+        c.text_center(&f.label, ask, mid, top + cover + m.dp(76.0), m.sub_px, t.pal.subtitle);
+    }
 
     // The line the count runs along, with nothing run along it yet.
     let bar_y = top + cover + m.dp(114.0);
@@ -873,7 +928,30 @@ fn music_play(c: &mut Canvas, t: &Theme, f: &Fonts, l: Lang) {
     let r = m.dp(31.0);
     let (art, ox, oy) = widgets::chip_at(t, mid, cy, r);
     c.lay(&art, ox, oy, 1.0);
-    icons::glyph(c, Icon::Play, mid, cy, r * 0.84, t.pal.chevron);
+    let ink = if current.is_some() { t.pal.text } else { t.pal.chevron };
+    icons::glyph(
+        c,
+        if state.music_playing { Icon::Pause } else { Icon::Play },
+        mid,
+        cy,
+        r * 0.84,
+        ink,
+    );
+    let mut hits = vec![Hit {
+        rect: Rect::new(mid - r, cy - r, r * 2.0, r * 2.0),
+        action: Action::MusicToggle,
+    }];
+    for (dx, label, action) in [
+        (-m.dp(96.0), "|<<", Action::MusicPrev),
+        (m.dp(96.0), ">>|", Action::MusicNext),
+    ] {
+        c.text_center(&f.heading, label, mid + dx, cy, m.dp(22.0), ink);
+        hits.push(Hit {
+            rect: Rect::new(mid + dx - r, cy - r, r * 2.0, r * 2.0),
+            action,
+        });
+    }
+    hits
 }
 
 /// The tasks page's three faces, in the order it names them across its top:

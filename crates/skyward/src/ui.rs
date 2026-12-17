@@ -41,7 +41,7 @@ use skyward_ui::app::{
     App, Asked, BackupAt, BackupEnd, BackupEntry, BackupRefusal, ClashChoice, DATA_OPENING,
     DATA_PARTITION, DECRYPT_FIRST, DOWNLOADS, Data, DownloadEnd, Effect, EraseStop, FileKind,
     FileOp, FileRow, FileTask, FolderRefused, FsAction, FsRow, Have, Held, INSTALL_UNFINISHED,
-    ItemEnd, ItemState, JobEnd, Keep, Keys, LeftOut, LeftOutWhy, Log, LogSources, Missing,
+    ItemEnd, ItemState, JobEnd, Keep, Keys, LeftOut, LeftOutWhy, Log, LogSources, Missing, MusicSong,
     MountFailure, NotUnlocked, Part, PartKind, PartStop, Place, RenameRefused, Screen, Shot,
     SkywardEnd, SkywardStage, Target, Touch, USB_DRIVE, UsbDrive, UsbLink, Wipe,
 };
@@ -1865,6 +1865,57 @@ struct WpeWork {
     total: u64,
 }
 
+
+/// Songs in the phone's music folders: mp3/flac/wav the mmap player
+/// can decode, gathered a few folders deep from the usual places
+/// shared storage keeps them, sorted by name.
+fn scan_music() -> Vec<MusicSong> {
+    const ROOTS: [&str; 6] = [
+        "/sdcard/Music",
+        "/sdcard/Download",
+        "/data/media/0/Music",
+        "/data/media/0/Download",
+        "/mnt/user/0/primary/Music",
+        "/storage/emulated/0/Music",
+    ];
+    fn walk(dir: &Path, depth: usize, out: &mut Vec<MusicSong>) {
+        if depth > 3 || out.len() >= 500 {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, depth + 1, out);
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            if lower.ends_with(".mp3")
+                || lower.ends_with(".flac")
+                || lower.ends_with(".wav")
+            {
+                let song = MusicSong {
+                    name: name.to_string(),
+                    path: path.to_string_lossy().into_owned(),
+                };
+                if !out.iter().any(|s| s.path == song.path) {
+                    out.push(song);
+                }
+            }
+        }
+    }
+    let mut songs = Vec::new();
+    for root in ROOTS {
+        walk(Path::new(root), 0, &mut songs);
+    }
+    songs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    let _ = skyward_sys::kmsg(&format!("music: scan found {} songs", songs.len()));
+    songs
+}
+
 struct Pages<'a> {
     cfg: &'a DeviceConfig,
     /// The phone's own programs that the recovery keeps running.
@@ -2049,6 +2100,9 @@ struct Pages<'a> {
     plugged: Option<Plugged>,
     seen: Option<String>,
     drive_at: Instant,
+    /// The music player process (`audio-probe play`), while a song
+    /// is loaded; paused with SIGSTOP, resumed with SIGCONT.
+    music_child: Option<std::process::Child>,
 }
 
 impl<'a> Pages<'a> {
@@ -2458,6 +2512,7 @@ impl<'a> Pages<'a> {
             plugged: None,
             seen: None,
             drive_at: Instant::now(),
+            music_child: None,
         })
     }
 
@@ -2776,6 +2831,7 @@ impl<'a> Pages<'a> {
         self.decrypt_told(now)?;
         self.auto_decrypt()?;
         self.shell_told()?;
+        self.music_told();
         self.take_in(drive_told, now)?;
         self.offer_storage(now)
     }
@@ -3238,6 +3294,78 @@ impl<'a> Pages<'a> {
 impl Pages<'_> {
     /// What the installer told: its page follows it, and its end starts
     /// what the package, the request or rescue asked for after it.
+
+    /// Play `path` with the mmap player, replacing any song already
+    /// loaded. The player's stderr goes to the recovery log through
+    /// kmsg-tagged lines it writes itself.
+    fn music_play(&mut self, path: &str) {
+        self.music_stop();
+        match std::process::Command::new("/system/bin/audio-probe")
+            .arg("play")
+            .arg(path)
+            .spawn()
+        {
+            Ok(child) => {
+                let _ = skyward_sys::kmsg(&format!(
+                    "music: playing {path} pid={}",
+                    child.id()
+                ));
+                self.music_child = Some(child);
+            }
+            Err(e) => {
+                let _ = skyward_sys::kmsg(&format!(
+                    "music: cannot start player for {path}: {e}"
+                ));
+                self.app.music_ended();
+            }
+        }
+    }
+
+    fn music_pause(&mut self, paused: bool) {
+        if let Some(child) = self.music_child.as_ref() {
+            let sig = if paused { libc::SIGSTOP } else { libc::SIGCONT };
+            unsafe {
+                libc::kill(child.id() as libc::pid_t, sig);
+            }
+            let _ = skyward_sys::kmsg(&format!(
+                "music: {} pid={}",
+                if paused { "paused" } else { "resumed" },
+                child.id()
+            ));
+        }
+    }
+
+    fn music_stop(&mut self) {
+        if let Some(mut child) = self.music_child.take() {
+            unsafe {
+                libc::kill(child.id() as libc::pid_t, libc::SIGCONT);
+                libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+            }
+            let _ = child.wait();
+        }
+    }
+
+    /// Reap the player when the song ends on its own, so the
+    /// controls stop claiming it is playing.
+    fn music_told(&mut self) {
+        if let Some(child) = self.music_child.as_mut() {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let _ = skyward_sys::kmsg(&format!(
+                        "music: player ended {status}"
+                    ));
+                    self.music_child = None;
+                    self.app.music_ended();
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    self.music_child = None;
+                    self.app.music_ended();
+                }
+            }
+        }
+    }
+
     fn installer_told(&mut self, now: u64) -> Result<()> {
         use skyward_install::{Event as Told, Outcome};
         let told = self
@@ -4887,6 +5015,9 @@ impl Pages<'_> {
             }
             Effect::Cancel => self.cancel_install(now)?,
             Effect::ReadMounts => self.app.set_mounts(self.mounts()),
+            Effect::MusicScan => self.app.set_music_songs(scan_music()),
+            Effect::MusicPlay(path) => self.music_play(&path),
+            Effect::MusicPause(paused) => self.music_pause(paused),
             Effect::ReadMagiskModules => self
                 .app
                 .set_magisk_modules(skyward_ui::magisk::list_modules()),

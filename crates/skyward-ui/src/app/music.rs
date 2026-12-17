@@ -1,7 +1,7 @@
-//! The player the desktop opens: which of its two faces the page shows, and
-//! which shelf the list is looking at. The songs it will hold, the count it
-//! will run and the sound it will make are not here yet — the page is, so
-//! that the way in is settled before there is anything to play.
+//! The player the desktop opens: which of its two faces the page shows,
+//! which shelf the list is looking at, and the songs the runtime found.
+//! Playback itself is the runtime's: it spawns `audio-probe play` (mmap
+//! PCM, never writei) and this page only names what to play.
 
 /// The two faces of the player: the songs as a list, and the one being
 /// played with the controls that play it. The words across the top show one
@@ -33,6 +33,48 @@ pub enum MusicFilter {
     Artist,
     /// The folders they were taken from.
     Folder,
+}
+
+/// One song the runtime found on the phone: the name the list shows
+/// and the path the player opens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MusicSong {
+    pub name: String,
+    pub path: String,
+}
+
+impl super::App {
+    /// The runtime scanned the phone's music folders: keep the songs
+    /// and show them. The playing song is kept by path where it is
+    /// still in the list.
+    pub fn set_music_songs(&mut self, songs: Vec<MusicSong>) {
+        let playing_path = self
+            .state
+            .music_current
+            .and_then(|i| self.state.music_songs.get(i))
+            .map(|song| song.path.clone());
+        self.state.music_songs = songs;
+        self.state.music_scanned = true;
+        self.state.music_current = playing_path.and_then(|path| {
+            self.state
+                .music_songs
+                .iter()
+                .position(|song| song.path == path)
+        });
+        if self.state.music_current.is_none() {
+            self.state.music_playing = false;
+        }
+        self.refresh();
+    }
+
+    /// The player process ended on its own (song finished or failed):
+    /// the controls say so. The runtime calls this when it reaps it.
+    pub fn music_ended(&mut self) {
+        if self.state.music_playing {
+            self.state.music_playing = false;
+            self.refresh();
+        }
+    }
 }
 
 #[cfg(test)]

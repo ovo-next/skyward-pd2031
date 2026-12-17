@@ -95,6 +95,37 @@ impl App {
                 self.state.music_filter = filter;
                 self.refresh();
             }
+            Action::MusicPick(at) => {
+                if let Some(song) = self.state.music_songs.get(at) {
+                    let path = song.path.clone();
+                    self.state.music_current = Some(at);
+                    self.state.music_playing = true;
+                    self.state.music_face = MusicFace::Play;
+                    self.refresh();
+                    return vec![Effect::MusicPlay(path)];
+                }
+            }
+            Action::MusicToggle => {
+                if self.state.music_current.is_some() {
+                    self.state.music_playing = !self.state.music_playing;
+                    let paused = !self.state.music_playing;
+                    self.refresh();
+                    return vec![Effect::MusicPause(paused)];
+                }
+            }
+            Action::MusicNext | Action::MusicPrev => {
+                let count = self.state.music_songs.len();
+                if count > 0 {
+                    let at = match self.state.music_current {
+                        Some(cur) if action == Action::MusicNext => {
+                            (cur + 1) % count
+                        }
+                        Some(cur) => (cur + count - 1) % count,
+                        None => 0,
+                    };
+                    return self.act(Action::MusicPick(at), now);
+                }
+            }
             Action::TasksFace(face) => {
                 if self.state.tasks_face != face {
                     self.face_turn = self.face_snapshot(now);

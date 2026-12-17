@@ -73,11 +73,17 @@
  * Init writes are gated on a device marker (/vendor/etc present) so
  * qemu/host smoke runs can never touch host sysfs.
  *
- * Env gates: WPE_AUDIO_PROBE_SINE=1   audible sine (DEFAULT OFF:
- *            2026-12-15 ramoops: pcm_writei -> mt6853_afe_pcm_copy
- *            copy_from_user into AFE SRAM device memory alignment-
- *            faults the kernel at boot, nested mrdump panic, WDT
- *            reboot ~37s = black screen entering recovery)
+ * Env gates: WPE_AUDIO_PROBE_SINE=0   skip the audible sine (DEFAULT
+ *            ON since media31 via PCM_MMAP in this forked child:
+ *            user-space volatile stores into the mapping can at
+ *            worst SIGBUS this child. pcm_writei is NEVER used:
+ *            2026-12-15 ramoops proved its kernel copy_from_user
+ *            into AFE SRAM device memory alignment-faults the
+ *            kernel at boot, nested mrdump panic, WDT reboot ~37s)
+ *            play <file>               music player mode: decode
+ *            mp3/flac/wav (vendor single-header decoders) and play
+ *            through the same mmap path; SIGTERM stops, SIGSTOP/
+ *            SIGCONT pause/resume from the UI.
  *            WPE_AUDIO_PROBE_HAL=0    skip HAL service spawn
  *            WPE_AUDIO_PROBE_ROUTE=0  skip mixer route writes
  *            WPE_AUDIO_PROBE_INIT=0   skip fw staging/bind/insmod
@@ -108,6 +114,13 @@
 
 #include <tinyalsa/mixer.h>
 #include <tinyalsa/pcm.h>
+
+#define MINIMP3_IMPLEMENTATION
+#include "vendor/minimp3.h"
+#define DR_WAV_IMPLEMENTATION
+#include "vendor/dr_wav.h"
+#define DR_FLAC_IMPLEMENTATION
+#include "vendor/dr_flac.h"
 
 static void logf_(const char *fmt, ...) {
     va_list ap; va_start(ap, fmt);
@@ -378,6 +391,7 @@ static void grep_file(const char *path, const char *needle, int max_lines) {
 
 static int g_snd_nodes, g_mixer_ctls, g_route_set, g_pcm_dev = -1;
 static int g_pcm_card = -1, g_pcm_write_rc = -999, g_hal_alive;
+static unsigned long long g_pcm_frames;
 static int g_card_before = -1, g_card_after = -1, g_hal_elf;
 static int g_ko_candidates, g_insmod_ok, g_insmod_fail, g_fw_staged;
 static int g_dmesg_hits, g_hal_spawned;
@@ -2275,107 +2289,201 @@ static void mixer_dump_and_route(void) {
     logf_("mixer route writes ok=%d (route=%d)", g_route_set, route);
 }
 
+
+/* ---- mmap PCM output (media31): the only sample path ------------
+ * pcm_writei copies in-kernel and panics on PD2031 (see header).
+ * Here user space stores into the mmap ring itself: one aligned
+ * volatile 32-bit store per stereo frame (16-bit for mono), never
+ * memcpy. Worst case on device memory is SIGBUS in this process. */
+static volatile sig_atomic_t g_play_stop;
+static void play_stop_handler(int sig) { (void)sig; g_play_stop = 1; }
+
+struct mmap_out {
+    struct pcm *pcm;
+    unsigned channels, rate;
+    int started;
+    unsigned long long frames_written;
+};
+
+static int mmap_out_open(struct mmap_out *o, int card, unsigned dev,
+                         unsigned rate, unsigned channels) {
+    struct pcm_config cfg = {0};
+    cfg.channels = channels;
+    cfg.rate = rate;
+    cfg.period_size = 1024;
+    cfg.period_count = 4;
+    cfg.format = PCM_FORMAT_S16_LE;
+    memset(o, 0, sizeof(*o));
+    o->channels = channels; o->rate = rate;
+    o->pcm = pcm_open((unsigned)card, dev, PCM_OUT | PCM_MMAP, &cfg);
+    if (!o->pcm) {
+        logf_("pcm_open mmap card%d dev%u %uHz %uch -> NULL errno=%d %s",
+              card, dev, rate, channels, errno, strerror(errno));
+        return -1;
+    }
+    if (!pcm_is_ready(o->pcm)) {
+        logf_("pcm_open mmap card%d dev%u %uHz %uch NOT READY: %s",
+              card, dev, rate, channels, pcm_get_error(o->pcm));
+        pcm_close(o->pcm); o->pcm = NULL;
+        return -1;
+    }
+    logf_("pcm_open mmap card%d dev%u %uHz %uch READY", card, dev,
+          rate, channels);
+    return 0;
+}
+
+/* Write S16 interleaved frames; returns frames written or -1. */
+static long mmap_out_write(struct mmap_out *o, const short *buf,
+                           unsigned frames) {
+    unsigned done = 0;
+    int stalls = 0;
+    while (done < frames && !g_play_stop) {
+        void *areas = NULL;
+        unsigned offset = 0, avail = frames - done;
+        if (pcm_mmap_begin(o->pcm, &areas, &offset, &avail) < 0 ||
+            !areas) {
+            logf_("pcm_mmap_begin FAILED err='%s'", pcm_get_error(o->pcm));
+            return done ? (long)done : -1;
+        }
+        if (avail == 0) {
+            if (!o->started) {
+                if (pcm_start(o->pcm) < 0)
+                    logf_("pcm_start err='%s'", pcm_get_error(o->pcm));
+                o->started = 1;
+            }
+            if (pcm_wait(o->pcm, 200) < 0 && ++stalls > 25) {
+                /* XRUN (e.g. after SIGSTOP pause): re-prepare. */
+                logf_("pcm_wait stall, pcm_prepare err='%s'",
+                      pcm_get_error(o->pcm));
+                pcm_prepare(o->pcm);
+                o->started = 0; stalls = 0;
+            }
+            continue;
+        }
+        stalls = 0;
+        if (o->frames_written == 0)
+            logf_("mmap areas=%p offset=%u avail=%u align16=%d",
+                  areas, offset, avail,
+                  (int)(((uintptr_t)areas & 15) == 0));
+        if (o->channels == 2) {
+            volatile uint32_t *dst =
+                (volatile uint32_t *)areas + offset;
+            const uint32_t *src =
+                (const uint32_t *)(buf + done * 2);
+            for (unsigned i = 0; i < avail; i++) dst[i] = src[i];
+        } else {
+            volatile uint16_t *dst =
+                (volatile uint16_t *)areas + offset;
+            for (unsigned i = 0; i < avail; i++)
+                dst[i] = (uint16_t)buf[done + i];
+        }
+        int committed = pcm_mmap_commit(o->pcm, offset, avail);
+        if (committed < 0) {
+            logf_("pcm_mmap_commit FAILED err='%s', pcm_prepare",
+                  pcm_get_error(o->pcm));
+            pcm_prepare(o->pcm);
+            o->started = 0;
+            if (++stalls > 25) return done ? (long)done : -1;
+            continue;
+        }
+        done += (unsigned)committed;
+        o->frames_written += (unsigned)committed;
+        if (!o->started && o->frames_written >= 1024) {
+            if (pcm_start(o->pcm) < 0)
+                logf_("pcm_start err='%s'", pcm_get_error(o->pcm));
+            o->started = 1;
+        }
+    }
+    return (long)done;
+}
+
+static void mmap_out_close(struct mmap_out *o, int drain) {
+    if (!o->pcm) return;
+    if (drain && o->started && !g_play_stop) {
+        /* Let the ring (4x1024 frames) play out. */
+        usleep((useconds_t)(4096ULL * 1000000ULL / o->rate) + 50000);
+    }
+    pcm_stop(o->pcm);
+    pcm_close(o->pcm);
+    o->pcm = NULL;
+}
+
+/* Playback device list from /proc/asound/pcm, DSP-named skipped. */
+static int playback_devs(int card, unsigned *devs, int max) {
+    int n = 0;
+    FILE *f = fopen("/proc/asound/pcm", "r");
+    char line[256];
+    while (f && fgets(line, sizeof(line), f)) {
+        int c = -1, dv = -1;
+        if (sscanf(line, "%d-%d:", &c, &dv) != 2 || c != card) continue;
+        if (!strcasestr(line, "playback")) continue;
+        if (strcasestr(line, "dsp") || strcasestr(line, "offload") ||
+            strcasestr(line, "a2dp") || strcasestr(line, "voip"))
+            continue;
+        if (n < max) devs[n++] = (unsigned)dv;
+    }
+    if (f) fclose(f);
+    if (n == 0 && max >= 4) { devs[0]=0; devs[1]=1; devs[2]=2; devs[3]=3; n=4; }
+    return n;
+}
+
 static void pcm_child(void) {
     static const struct { unsigned rate, ch; } cfgs[] = {
         {48000, 2}, {44100, 2}, {48000, 1}, {16000, 1},
     };
     int card = g_pcm_card >= 0 ? g_pcm_card : 0;
-    /* Default OFF (see header): writei kernel-panics on PD2031. */
-    const char *sine_env = getenv("WPE_AUDIO_PROBE_SINE");
-    int sine = sine_env && !strcmp(sine_env, "1");
-    /* Playback devices from /proc/asound/pcm ("00-00: name : ...
-     * playback N"); DSP/offload-named devices are skipped -- with
-     * the ADSP unloaded their gen_pool is NULL and opening one may
-     * crash the kernel path. Fallback dev 0..3 if unparsable. */
-    unsigned devs[16]; int ndevs = 0;
-    {
-        FILE *f = fopen("/proc/asound/pcm", "r");
-        char line[256];
-        while (f && fgets(line, sizeof(line), f)) {
-            int c = -1, dv = -1;
-            if (sscanf(line, "%d-%d:", &c, &dv) != 2 || c != card)
-                continue;
-            if (!strcasestr(line, "playback")) continue;
-            if (strcasestr(line, "dsp") || strcasestr(line, "offload") ||
-                strcasestr(line, "a2dp") || strcasestr(line, "voip")) {
-                logf_("pcm dev%d skipped (DSP-named): %s", dv, line);
-                continue;
-            }
-            if (ndevs < 16) devs[ndevs++] = (unsigned)dv;
-        }
-        if (f) fclose(f);
-    }
-    if (ndevs == 0) { devs[0]=0; devs[1]=1; devs[2]=2; devs[3]=3; ndevs=4; }
-    logf_("pcm trying %d playback devs on card%d, first=%u", ndevs,
-          card, devs[0]);
+    /* Default ON via mmap (see header); =0 skips. This child is
+     * forked with a timeout, so even a SIGBUS here is contained. */
+    int sine = !env_off("WPE_AUDIO_PROBE_SINE");
+    unsigned devs[16];
+    int ndevs = playback_devs(card, devs, 16);
+    logf_("pcm trying %d playback devs on card%d, first=%u sine=%d",
+          ndevs, card, devs[0], sine);
     for (int di = 0; di < ndevs; di++) { unsigned dev = devs[di];
         for (unsigned c = 0; c < sizeof(cfgs) / sizeof(cfgs[0]); c++) {
-            struct pcm_config cfg = {0};
-            cfg.channels = cfgs[c].ch;
-            cfg.rate = cfgs[c].rate;
-            cfg.period_size = 1024;
-            cfg.period_count = 4;
-            cfg.format = PCM_FORMAT_S16_LE;
-            struct pcm *pcm = pcm_open((unsigned)card, dev, PCM_OUT, &cfg);
-            if (!pcm) {
-                logf_("pcm_open card%d dev%u %uHz %uch -> NULL errno=%d %s",
-                      card, dev, cfg.rate, cfg.channels, errno,
-                      strerror(errno));
+            struct mmap_out out;
+            if (mmap_out_open(&out, card, dev, cfgs[c].rate,
+                              cfgs[c].ch) < 0)
                 continue;
-            }
-            if (!pcm_is_ready(pcm)) {
-                logf_("pcm_open card%d dev%u %uHz %uch NOT READY: %s",
-                      card, dev, cfg.rate, cfg.channels,
-                      pcm_get_error(pcm));
-                pcm_close(pcm);
-                continue;
-            }
-            logf_("pcm_open card%d dev%u %uHz %uch READY (sine=%d)",
-                  card, dev, cfg.rate, cfg.channels, sine);
-            int wrc = 0;
+            /* wrc: 0 = sine frames really written, -2 = sine off
+             * (no frames, verdict must not claim viable), -1 fail. */
+            int wrc = -2;
             if (sine) {
-                unsigned frames = cfg.rate * 6 / 10; /* 0.6 s */
+                unsigned frames = cfgs[c].rate * 6 / 10; /* 0.6 s */
                 static short sine_buf[48000 * 6 / 10 * 2];
-                short *buf = sine_buf;
                 for (unsigned i = 0; i < frames; i++) {
-                    double t = (double)i / cfg.rate;
+                    double t = (double)i / cfgs[c].rate;
                     double env = i < 480 ? i / 480.0
                                  : (frames - i < 480
                                         ? (frames - i) / 480.0 : 1.0);
-                    short s = (short)(12000 * env *
+                    short v = (short)(12000 * env *
                                       sin(2 * M_PI * 440 * t));
-                    for (unsigned ch = 0; ch < cfg.channels; ch++)
-                        buf[i * cfg.channels + ch] = s;
+                    for (unsigned ch = 0; ch < cfgs[c].ch; ch++)
+                        sine_buf[i * cfgs[c].ch + ch] = v;
                 }
                 long long t0 = now_ms();
-                unsigned done = 0;
-                while (done < frames && wrc == 0) {
-                    unsigned chunk = frames - done > 1024
-                                         ? 1024 : frames - done;
-                    int r = pcm_writei(pcm, buf + done * cfg.channels,
-                                       chunk);
-                    if (r < 0) { wrc = r; break; }
-                    done += chunk;
-                }
-                logf_("pcm_writei sine440 card%d dev%u frames=%u/%u rc=%d "
-                      "err='%s' elapsed=%lld ms (expect ~600 if really "
-                      "playing)", card, dev, done, frames, wrc,
-                      pcm_get_error(pcm), now_ms() - t0);
+                long done = mmap_out_write(&out, sine_buf, frames);
+                wrc = (done == (long)frames) ? 0 : -1;
+                logf_("mmap sine440 card%d dev%u frames=%ld/%u rc=%d "
+                      "elapsed=%lld ms (expect ~600 if really playing)",
+                      card, dev, done, frames, wrc, now_ms() - t0);
             }
             int tfd = open(result_path_buf("audio-probe-pcm.txt"),
                            O_WRONLY | O_CREAT | O_TRUNC, 0644);
             if (tfd >= 0) {
-                char tb[64];
-                int tl = snprintf(tb, sizeof(tb), "%d %u %d\n", card,
-                                  dev, wrc);
+                char tb[96];
+                int tl = snprintf(tb, sizeof(tb), "%d %u %d %llu\n",
+                                  card, dev, wrc,
+                                  out.frames_written);
                 if (write(tfd, tb, (size_t)tl) < 0) { /* parent logs */ }
                 close(tfd);
             }
-            pcm_close(pcm);
+            mmap_out_close(&out, sine && wrc == 0);
             return;
         }
     }
-    logf_("pcm: NO dev/config combination opened ready on card%d", card);
+    logf_("pcm: NO dev/config combination opened ready (mmap) on "
+          "card%d", card);
 }
 
 /* ---- HAL dlopen evidence + service spawn ------------------------ */
@@ -2609,13 +2717,195 @@ static void hal_spawn(void) {
     dump_file("/data/wpe/audio-service.log", 30);
 }
 
-int main(void) {
+/* ---- music player mode: audio-probe play <file> ------------------
+ * Decodes mp3/flac/wav with the vendor single-header decoders and
+ * plays through the same mmap path as the sine. Output is fixed
+ * 48kHz stereo S16; other rates are linear-resampled, mono is
+ * duplicated. SIGTERM stops, SIGSTOP/SIGCONT pause/resume (the
+ * writer re-prepares after the resulting XRUN). */
+struct decoder {
+    int kind; /* 1 wav, 2 flac, 3 mp3 */
+    unsigned rate, channels;
+    drwav wav;
+    drflac *flac;
+    mp3dec_t mp3;
+    uint8_t *mp3_data;
+    size_t mp3_len, mp3_pos;
+    short mp3_pcm[MINIMP3_MAX_SAMPLES_PER_FRAME];
+    unsigned mp3_have, mp3_at;
+};
+
+static long decoder_pull(struct decoder *d, short *buf, unsigned frames) {
+    if (d->kind == 1)
+        return (long)drwav_read_pcm_frames_s16(&d->wav, frames, buf);
+    if (d->kind == 2)
+        return (long)drflac_read_pcm_frames_s16(d->flac, frames, buf);
+    unsigned done = 0;
+    while (done < frames) {
+        if (d->mp3_at >= d->mp3_have) {
+            if (d->mp3_pos >= d->mp3_len) break;
+            mp3dec_frame_info_t info;
+            int samples = mp3dec_decode_frame(
+                &d->mp3, d->mp3_data + d->mp3_pos,
+                (int)(d->mp3_len - d->mp3_pos), d->mp3_pcm, &info);
+            if (info.frame_bytes <= 0) break;
+            d->mp3_pos += (size_t)info.frame_bytes;
+            if (samples <= 0) continue;
+            d->rate = (unsigned)info.hz;
+            d->channels = (unsigned)info.channels;
+            d->mp3_have = (unsigned)samples;
+            d->mp3_at = 0;
+        }
+        unsigned take = d->mp3_have - d->mp3_at;
+        if (take > frames - done) take = frames - done;
+        memcpy(buf + done * d->channels,
+               d->mp3_pcm + d->mp3_at * d->channels,
+               take * d->channels * sizeof(short));
+        d->mp3_at += take;
+        done += take;
+    }
+    return (long)done;
+}
+
+static int has_ext(const char *path, const char *ext) {
+    size_t a = strlen(path), b = strlen(ext);
+    return a > b && !strcasecmp(path + a - b, ext);
+}
+
+static int play_file(const char *path) {
+    signal(SIGTERM, play_stop_handler);
+    signal(SIGINT, play_stop_handler);
+    struct decoder d;
+    memset(&d, 0, sizeof(d));
+    if (has_ext(path, ".wav")) {
+        if (!drwav_init_file(&d.wav, path, NULL)) {
+            logf_("play: cannot open wav %s", path); return 2;
+        }
+        d.kind = 1; d.rate = d.wav.sampleRate; d.channels = d.wav.channels;
+    } else if (has_ext(path, ".flac")) {
+        d.flac = drflac_open_file(path, NULL);
+        if (!d.flac) { logf_("play: cannot open flac %s", path); return 2; }
+        d.kind = 2; d.rate = d.flac->sampleRate; d.channels = d.flac->channels;
+    } else if (has_ext(path, ".mp3")) {
+        FILE *f = fopen(path, "rb");
+        if (!f) { logf_("play: cannot open %s errno=%d", path, errno); return 2; }
+        fseek(f, 0, SEEK_END);
+        long len = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        d.mp3_data = malloc(len > 0 ? (size_t)len : 1);
+        if (!d.mp3_data || fread(d.mp3_data, 1, (size_t)len, f) != (size_t)len) {
+            logf_("play: cannot read %s", path); fclose(f); return 2;
+        }
+        fclose(f);
+        d.mp3_len = (size_t)len;
+        mp3dec_init(&d.mp3);
+        d.kind = 3; d.rate = 44100; d.channels = 2;
+        /* Prime one frame so rate/channels are real before opening PCM. */
+        short prime[MINIMP3_MAX_SAMPLES_PER_FRAME];
+        long got = decoder_pull(&d, prime, 1);
+        (void)got;
+        /* Rewind: simplest correct priming is to start over. */
+        mp3dec_init(&d.mp3);
+        d.mp3_pos = 0; d.mp3_have = 0; d.mp3_at = 0;
+    } else {
+        logf_("play: unsupported extension %s (mp3/flac/wav only)", path);
+        return 2;
+    }
+    if (d.channels == 0 || d.channels > 2 || d.rate == 0) {
+        logf_("play: bad format rate=%u ch=%u", d.rate, d.channels);
+        return 2;
+    }
+    logf_("play: %s kind=%d rate=%u ch=%u", path, d.kind, d.rate, d.channels);
+
+    if (card_count() <= 0 && env_off("WPE_AUDIO_PLAY_FORCE") &&
+        !getenv("WPE_AUDIO_PLAY_FORCE")) {
+        logf_("play: no ALSA card"); return 3;
+    }
+    ensure_snd_nodes();
+    mixer_dump_and_route();
+    int card = g_pcm_card >= 0 ? g_pcm_card : 0;
+    unsigned devs[16];
+    int ndevs = playback_devs(card, devs, 16);
+    struct mmap_out out;
+    int opened = 0;
+    for (int i = 0; i < ndevs && !opened; i++)
+        opened = mmap_out_open(&out, card, devs[i], 48000, 2) == 0;
+    if (!opened) { logf_("play: no mmap PCM dev opened"); return 3; }
+
+    /* Streaming linear resample to 48k stereo with phase carry. */
+    static short in_buf[8192 * 2];
+    static short out_buf[8192 * 2];
+    unsigned in_have = 0;
+    double pos = 0.0;
+    double step = (double)d.rate / 48000.0;
+    short last_l = 0, last_r = 0;
+    int eof = 0;
+    long long t0 = now_ms(), last_log = t0;
+    while (!g_play_stop) {
+        unsigned produced = 0;
+        while (produced < 4096 && !g_play_stop) {
+            if ((unsigned)pos >= in_have) {
+                if (eof) break;
+                long got = decoder_pull(&d, in_buf, 8192);
+                if (got <= 0) { eof = 1; break; }
+                /* Keep the frame at pos as the interpolation anchor. */
+                if (in_have > 0) {
+                    unsigned at = in_have - 1;
+                    last_l = in_buf[at * d.channels];
+                    last_r = d.channels == 2 ? in_buf[at * 2 + 1] : last_l;
+                }
+                pos -= in_have;
+                if (pos < 0) pos = 0;
+                in_have = (unsigned)got;
+                continue;
+            }
+            unsigned i0 = (unsigned)pos;
+            double frac = pos - i0;
+            short l0 = i0 == 0 && out.frames_written ? last_l
+                       : in_buf[i0 * d.channels];
+            short r0 = d.channels == 2
+                ? (i0 == 0 && out.frames_written ? last_r : in_buf[i0 * 2 + 1])
+                : l0;
+            unsigned i1 = i0 + 1 < in_have ? i0 + 1 : i0;
+            short l1 = in_buf[i1 * d.channels];
+            short r1 = d.channels == 2 ? in_buf[i1 * 2 + 1] : l1;
+            out_buf[produced * 2] =
+                (short)(l0 + (l1 - l0) * frac);
+            out_buf[produced * 2 + 1] =
+                (short)(r0 + (r1 - r0) * frac);
+            produced++;
+            pos += step;
+        }
+        if (produced == 0) break;
+        if (mmap_out_write(&out, out_buf, produced) < 0) {
+            logf_("play: mmap write failed");
+            break;
+        }
+        if (now_ms() - last_log > 10000) {
+            last_log = now_ms();
+            logf_("play: %llu frames (%.1f s) written",
+                  out.frames_written, out.frames_written / 48000.0);
+        }
+        if (eof && (unsigned)pos >= in_have) break;
+    }
+    logf_("play: done frames=%llu (%.1f s) stop=%d elapsed=%lld ms",
+          out.frames_written, out.frames_written / 48000.0,
+          (int)g_play_stop, now_ms() - t0);
+    mmap_out_close(&out, 1);
+    if (d.kind == 1) drwav_uninit(&d.wav);
+    if (d.kind == 2) drflac_close(d.flac);
+    free(d.mp3_data);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc >= 3 && !strcmp(argv[1], "play"))
+        return play_file(argv[2]);
     g_t0 = now_ms();
     alarm(25); /* backstop; launcher kills at 15 s, phases self-bound */
     logf_("start pid=%d uid=%d sine=%d hal=%d route=%d init=%d "
           "insmod=%d on_device=%d", (int)getpid(), (int)getuid(),
-          (getenv("WPE_AUDIO_PROBE_SINE") &&
-           !strcmp(getenv("WPE_AUDIO_PROBE_SINE"), "1")),
+          !env_off("WPE_AUDIO_PROBE_SINE"),
           !env_off("WPE_AUDIO_PROBE_HAL"),
           !env_off("WPE_AUDIO_PROBE_ROUTE"),
           !env_off("WPE_AUDIO_PROBE_INIT"),
@@ -2682,8 +2972,9 @@ int main(void) {
             char tb[64] = {0};
             ssize_t tn = read(tfd, tb, sizeof(tb) - 1);
             close(tfd);
-            if (tn <= 0 || sscanf(tb, "%d %d %d", &g_pcm_card,
-                                  &g_pcm_dev, &g_pcm_write_rc) != 3)
+            if (tn <= 0 || sscanf(tb, "%d %d %d %llu", &g_pcm_card,
+                                  &g_pcm_dev, &g_pcm_write_rc,
+                                  &g_pcm_frames) < 3)
                 g_pcm_dev = -1;
         }
     } else {
@@ -2717,10 +3008,22 @@ int main(void) {
           g_bind_sram_errno, g_deferred_audio, g_rsv_adsp,
           g_mblock_null, g_lk_load, g_lk_sysram, g_tfa_bound,
           g_usb_audio_drv, g_machine_fail, g_adsp_disable);
-    if (g_card_after > 0 && g_pcm_dev >= 0)
-        logf_("VERDICT card present and PCM opened card=%d dev=%d "
-              "write_rc=%d -- tinyalsa path viable, route/sink next",
-              g_pcm_card, g_pcm_dev, g_pcm_write_rc);
+    if (g_card_after > 0 && g_pcm_dev >= 0 && g_pcm_write_rc == 0 &&
+        g_pcm_frames > 0)
+        logf_("VERDICT card present, mmap sine wrote %llu frames "
+              "card=%d dev=%d -- mmap tinyalsa path viable; if the "
+              "440Hz was audible the speaker route is proven",
+              g_pcm_frames, g_pcm_card, g_pcm_dev);
+    else if (g_card_after > 0 && g_pcm_dev >= 0 &&
+             g_pcm_write_rc == -2)
+        logf_("VERDICT card present and mmap PCM opened card=%d "
+              "dev=%d, sine=off, no frames written -- audibility "
+              "unproven", g_pcm_card, g_pcm_dev);
+    else if (g_card_after > 0 && g_pcm_dev >= 0)
+        logf_("VERDICT card present, mmap PCM opened card=%d dev=%d "
+              "but sine write failed rc=%d frames=%llu -- see mmap "
+              "lines above (SIGBUS would kill only the pcm child)",
+              g_pcm_card, g_pcm_dev, g_pcm_write_rc, g_pcm_frames);
     else if (g_card_after > 0)
         logf_("VERDICT card present but no PCM dev opened -- mixer "
               "dump + dmesg lines are the evidence; no sound/beep "

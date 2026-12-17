@@ -494,6 +494,14 @@ pub enum Action {
     /// Show this shelf of the player's list: all the songs, or the albums,
     /// the artists or the folders they are kept by.
     MusicFilter(MusicFilter),
+    /// Play the song at this place in the player's list.
+    MusicPick(usize),
+    /// Pause the playing song, or resume the paused one.
+    MusicToggle,
+    /// Play the next song in the list, wrapping at the end.
+    MusicNext,
+    /// Play the previous song in the list, wrapping at the start.
+    MusicPrev,
     /// Show this face of the tasks page: the processes, or the performance.
     TasksFace(TasksFace),
     /// End the application at this place on the processes face. Nothing is
@@ -859,6 +867,14 @@ pub enum Effect {
     Cancel,
     /// Read the slot's partitions for the mount page, which has just opened.
     ReadMounts,
+    /// Scan the phone's music folders for songs, telling the player
+    /// with [`App::set_music_songs`].
+    MusicScan,
+    /// Play this file with the mmap player, replacing any song
+    /// already sounding.
+    MusicPlay(String),
+    /// Pause (`true`) or resume (`false`) the player process.
+    MusicPause(bool),
     /// Read what the boot control holds of the slots, telling it with
     /// [`App::set_boot_slots`].
     ReadSlots,
