@@ -1,9 +1,30 @@
-/* media36: HAL route bring-up on explicit play (see the
+/* media37: feed samples through the HAL stream write() itself.
+ * media36 held the legacy audio.primary stream open but never
+ * wrote to it, and ovo's test still sat at 0:00: an open-but-
+ * unwritten HAL stream leaves the AFE clock gated (the PCM only
+ * starts on first write), so no FE ring could consume either,
+ * and standby/close just tore the route back down. media37
+ * therefore re-execs `play` with the fixed LD_LIBRARY_PATH
+ * (same pid, so the UI's SIGSTOP pause / SIGTERM stop still hit
+ * the writer), dlopens audio.primary in-process, and writes
+ * decoded PCM through the stock HAL path in get_buffer_size()
+ * aligned chunks -- the exact path stock Android uses, where
+ * the HAL (not us) drives tinyalsa. We still never call
+ * pcm_writei ourselves. Progress advances on frames the HAL
+ * accepted minus its reported latency (or its presentation
+ * position when that advances). A watchdog child kills a write
+ * blocked >6 s (DMA dead below the HAL) so the UI cannot hang
+ * at 0:00 forever, and a pacing check aborts a write that
+ * returns instantly without consuming. Any HAL failure before
+ * or during playback falls back to the media36 mmap FE sweep.
+ * WPE_AUDIO_HAL_WRITE=0 forces the old mmap-only path.
+ * No boot beep: all of this is explicit-play only.
+ *
+ * media36: HAL route bring-up on explicit play (see the
  * media36 section below hal_dlopen): vendor HAL service +
  * audioserver spawned with a fixed LD_LIBRARY_PATH, legacy
  * audio.primary stream held by a hal-route helper while FEs
  * are swept for a consuming mmap ring (held/standby/closed).
- * HAL write() is never called (pcm_writei kernel panic).
  * Online music moved Openverse -> Kuwo/Kugou (skyward-net).
  *
  * media10 audio probe (vivo PD2031 recovery, extra-web).
@@ -89,9 +110,10 @@
  *            into AFE SRAM device memory alignment-faults the
  *            kernel at boot, nested mrdump panic, WDT reboot ~37s)
  *            play <file>               music player mode: decode
- *            mp3/flac/wav (vendor single-header decoders) and play
- *            through the same mmap path; SIGTERM stops, SIGSTOP/
- *            SIGCONT pause/resume from the UI.
+ *            mp3/flac/wav and write through the HAL stream
+ *            (media37), mmap FE sweep as fallback; SIGTERM
+ *            stops, SIGSTOP/SIGCONT pause/resume from the UI.
+ *            WPE_AUDIO_HAL_WRITE=0    skip HAL write, mmap only
  *            WPE_AUDIO_PROBE_HAL=0    skip HAL service spawn
  *            WPE_AUDIO_HAL_ROUTE=0    skip legacy HAL route helper
  *            WPE_AUDIO_PROBE_ROUTE=0  skip mixer route writes
@@ -2817,12 +2839,13 @@ static void tfa_bind_retry(void) {
  * again after each -- the HAL may hold the very FE we need, or
  * its init may be the part that persists.
  *
- * The HAL stream's write() is NEVER called: MTK HAL writes go
- * through tinyalsa pcm_writei, whose kernel copy into AFE SRAM
- * panicked the kernel in media24-28. Samples only ever move
- * through our own PCM_MMAP ring. For the same reason the
- * browser bundle's tinyalsasink (nm: U pcm_writei) is disabled
- * ramdisk-side until the bundle sink is rebuilt on mmap. */
+ * media36 never called the HAL stream's write() (fear of the
+ * media24-28 pcm_writei panic); media37 supersedes that: the
+ * held-but-unwritten stream never started the AFE clock, so
+ * hal-play now writes through the HAL itself (see media37
+ * section below). The browser bundle's tinyalsasink (nm: U
+ * pcm_writei) stays disabled: that is OUR direct pcm_writei,
+ * which remains banned. */
 
 static void hal_libpath(int elf_class, char *out, size_t sz) {
     static const char *const dirs64[] = {
@@ -3039,7 +3062,22 @@ struct hal_audio_stream_out {
     struct hal_audio_stream common;
     uint32_t (*get_latency)(void *out);
     int (*set_volume)(void *out, float left, float right);
-    /* write() follows and is NEVER called (pcm_writei panic). */
+    /* media37: write() IS called, but only from the hal-play
+     * path in this process (stock HAL path, aligned chunks).
+     * We still never call tinyalsa pcm_writei ourselves. */
+    long (*write)(void *out, const void *buffer, size_t bytes);
+    int (*get_render_position)(void *out, uint32_t *dsp_frames);
+    int (*get_next_write_timestamp)(void *out, long long *timestamp);
+    int (*set_callback)(void *out, void *callback, void *cookie);
+    int (*pause)(void *out);
+    int (*resume)(void *out);
+    int (*drain)(void *out, int type);
+    int (*flush)(void *out);
+    int (*get_presentation_position)(void *out,
+                                     unsigned long long *frames,
+                                     struct timespec *timestamp);
+    int (*start)(void *out);
+    int (*stop)(void *out);
 };
 struct hal_audio_hw_device {
     struct hal_hw_device common;
@@ -3066,6 +3104,387 @@ struct hal_audio_hw_device {
                                 struct hal_audio_stream_out *out);
 };
 
+/* ---- media37: HAL stream open (shared) + hal-play writer --------
+ * media36 held this stream open and never wrote; the AFE clock
+ * only starts on the first HAL write, so nothing consumed.
+ * hal-play (in the play process itself, after re-exec with the
+ * fixed LD_LIBRARY_PATH) writes decoded PCM through the stock
+ * HAL in get_buffer_size() chunks from a 64-byte-aligned staging
+ * buffer -- the AudioFlinger contract. The HAL drives tinyalsa
+ * internally exactly as in stock Android; we never call
+ * pcm_writei ourselves. */
+struct hal_opened {
+    struct hal_hw_device *raw;
+    struct hal_audio_hw_device *dev;
+    struct hal_audio_stream_out *out;
+    unsigned rate, buffer_bytes, latency_ms;
+};
+
+/* dlopen audio.primary, open device + speaker stream. `tag`
+ * prefixes log lines ("hal-route" / "hal-play"); `phase`
+ * receives a short failure name for the verdict line.
+ * Returns 0 with *o filled, -1 on failure (nothing held). */
+static int hal_open_stream(const char *tag, struct hal_opened *o,
+                           char *phase, size_t phase_sz) {
+    memset(o, 0, sizeof(*o));
+    snprintf(phase, phase_sz, "open-start");
+    static const char *const dirs[] = {
+        "/vendor/lib64/hw", "/vendor/lib/hw", NULL
+    };
+    char so[1024] = {0};
+    for (int di = 0; dirs[di] && !so[0]; di++) {
+        ap_dir *d = ap_opendir(dirs[di]);
+        if (!d) continue;
+        struct dirent *e;
+        while ((e = ap_readdir(d)) != NULL) {
+            if (name_has(e->d_name, "audio.primary.") &&
+                strstr(e->d_name, ".so")) {
+                snprintf(so, sizeof(so), "%s/%s", dirs[di], e->d_name);
+                break;
+            }
+        }
+        ap_closedir(d);
+    }
+    if (!so[0]) {
+        logf_("%s: no audio.primary.*.so in /vendor/lib64/hw", tag);
+        snprintf(phase, phase_sz, "failed no-audio.primary");
+        return -1;
+    }
+    dlerror();
+    void *h = dlopen(so, RTLD_NOW | RTLD_LOCAL);
+    logf_("%s dlopen %s -> %p %s", tag, so, h,
+          h ? "" : (dlerror() ?: "?"));
+    if (!h) {
+        snprintf(phase, phase_sz, "failed dlopen");
+        return -1;
+    }
+    struct hal_hw_module *mod =
+        (struct hal_hw_module *)dlsym(h, "HMI");
+    logf_("%s HMI=%p id=%s name=%s module_api=0x%x", tag, (void *)mod,
+          mod ? mod->id : "?", mod ? mod->name : "?",
+          mod ? mod->module_api_version : 0);
+    if (!mod || !mod->methods || !mod->methods->open) {
+        snprintf(phase, phase_sz, "failed no-HMI-open");
+        return -1;
+    }
+    int rc = mod->methods->open(mod, "audio_hw_if", &o->raw);
+    logf_("%s module open audio_hw_if rc=%d dev=%p", tag, rc,
+          (void *)o->raw);
+    if (rc != 0 || !o->raw) {
+        snprintf(phase, phase_sz, "failed module-open");
+        return -1;
+    }
+    o->dev = (struct hal_audio_hw_device *)o->raw;
+    logf_("%s dev version=0x%x supported_devices=0x%x", tag,
+          o->raw->version, o->dev->supported_devices);
+    if (o->dev->init_check)
+        logf_("%s init_check rc=%d", tag, o->dev->init_check(o->dev));
+    if (o->dev->set_mode)
+        logf_("%s set_mode(NORMAL) rc=%d", tag,
+              o->dev->set_mode(o->dev, 0));
+    if (o->dev->set_master_volume)
+        logf_("%s set_master_volume(1.0) rc=%d", tag,
+              o->dev->set_master_volume(o->dev, 1.0f));
+    struct hal_audio_config cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.sample_rate = 48000;
+    cfg.channel_mask = 0x3; /* AUDIO_CHANNEL_OUT_STEREO */
+    cfg.format = 0x1;       /* AUDIO_FORMAT_PCM_16_BIT */
+    /* AUDIO_DEVICE_OUT_SPEAKER=0x2, AUDIO_OUTPUT_FLAG_PRIMARY=0x1 */
+    rc = o->dev->open_output_stream(o->dev, 1, 0x2, 0x1, &cfg,
+                                    &o->out, NULL);
+    logf_("%s open_output_stream speaker 48k stereo rc=%d "
+          "out=%p cfg.rate=%u mask=0x%x fmt=%d frame_count=%u",
+          tag, rc, (void *)o->out, cfg.sample_rate, cfg.channel_mask,
+          cfg.format, cfg.frame_count);
+    if (rc != 0 || !o->out) {
+        snprintf(phase, phase_sz, "failed open-output-stream");
+        if (o->raw->close) o->raw->close(o->raw);
+        o->raw = NULL; o->dev = NULL;
+        return -1;
+    }
+    if (o->dev->set_parameters)
+        logf_("%s dev set_parameters routing=2 rc=%d", tag,
+              o->dev->set_parameters(o->dev, "routing=2"));
+    if (o->out->common.set_parameters)
+        logf_("%s stream set_parameters routing=2 rc=%d", tag,
+              o->out->common.set_parameters(o->out, "routing=2"));
+    if (o->out->set_volume)
+        logf_("%s stream set_volume(1,1) rc=%d", tag,
+              o->out->set_volume(o->out, 1.0f, 1.0f));
+    o->rate = o->out->common.get_sample_rate
+        ? o->out->common.get_sample_rate(o->out) : 0;
+    if (!o->rate) o->rate = cfg.sample_rate ? cfg.sample_rate : 48000;
+    o->buffer_bytes = o->out->common.get_buffer_size
+        ? (unsigned)o->out->common.get_buffer_size(o->out) : 0;
+    o->latency_ms = o->out->get_latency
+        ? o->out->get_latency(o->out) : 0;
+    logf_("%s stream rate=%u channels=0x%x buffer=%u latency=%ums "
+          "device=0x%x write=%p get_presentation_position=%p",
+          tag, o->rate,
+          o->out->common.get_channels
+              ? o->out->common.get_channels(o->out) : 0,
+          o->buffer_bytes, o->latency_ms,
+          o->out->common.get_device
+              ? o->out->common.get_device(o->out) : 0,
+          (void *)o->out->write,
+          (void *)o->out->get_presentation_position);
+    snprintf(phase, phase_sz, "stream-open");
+    return 0;
+}
+
+static void hal_close_stream(const char *tag, struct hal_opened *o) {
+    if (o->out && o->dev) {
+        o->dev->close_output_stream(o->dev, o->out);
+        o->out = NULL;
+        logf_("%s stream closed", tag);
+    }
+    if (o->raw && o->raw->close)
+        logf_("%s device close rc=%d", tag, o->raw->close(o->raw));
+    o->raw = NULL; o->dev = NULL;
+}
+
+/* Kernel-side evidence while the HAL writes: which FE is open,
+ * its state and hw_ptr. This is the decisive line media36
+ * lacked -- if hw_ptr advances here, DMA consumes through the
+ * HAL even though our own mmap ring never did. */
+static void log_pcm_status(const char *where) {
+    int card = g_pcm_card >= 0 ? g_pcm_card : 0;
+    int shown = 0;
+    for (int dev = 0; dev <= 9 && shown < 4; dev++) {
+        char path[128];
+        snprintf(path, sizeof(path),
+                 "/proc/asound/card%d/pcm%dp/sub0/status", card, dev);
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        char state[64] = "?", hw[64] = "?", appl[64] = "?";
+        char line[256];
+        while (fgets(line, sizeof(line), f)) {
+            if (sscanf(line, "state: %63s", state) == 1) continue;
+            if (sscanf(line, "hw_ptr: %63s", hw) == 1) continue;
+            if (sscanf(line, "appl_ptr: %63s", appl) == 1) continue;
+        }
+        fclose(f);
+        logf_("pcm-status %s card%d dev%d state=%s hw_ptr=%s "
+              "appl_ptr=%s", where, card, dev, state, hw, appl);
+        shown++;
+    }
+    if (!shown)
+        logf_("pcm-status %s: no /proc/asound/card%d/pcm*p status "
+              "(no FE open?)", where, card);
+}
+
+/* Watchdog for a HAL write blocked on a dead DMA: the write
+ * call itself cannot time out, and progress would hang exactly
+ * like media36's 0:00. The writer touches the heartbeat file
+ * around every chunk; if it goes stale >6 s while the writer
+ * is not SIGSTOP-paused by the UI, log the kernel PCM state
+ * and kill the writer so the player ends with a verdict
+ * instead of hanging. Exits when the writer exits. */
+#define HAL_PLAY_BEAT "/tmp/skyward-hal-play.beat"
+static void hal_beat(void) {
+    int fd = open(HAL_PLAY_BEAT, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) close(fd);
+}
+static pid_t hal_watchdog_start(void) {
+    hal_beat();
+    pid_t parent = getpid();
+    pid_t pid = fork();
+    if (pid != 0) {
+        if (pid > 0)
+            logf_("hal-play watchdog pid=%d (kills writer if a HAL "
+                  "write blocks >6 s unpaused)", (int)pid);
+        return pid;
+    }
+    /* Child: never inherit the play stop handler semantics. */
+    signal(SIGTERM, SIG_DFL);
+    signal(SIGINT, SIG_IGN);
+    long long stale_since = 0;
+    for (;;) {
+        usleep(500000);
+        if (kill(parent, 0) != 0) _exit(0);
+        /* Paused by the UI (SIGSTOP): not a stall. */
+        char path[64], buf[512] = {0};
+        snprintf(path, sizeof(path), "/proc/%d/stat", (int)parent);
+        int fd = open(path, O_RDONLY);
+        char state = '?';
+        if (fd >= 0) {
+            ssize_t n = read(fd, buf, sizeof(buf) - 1);
+            close(fd);
+            if (n > 0) {
+                char *rp = strrchr(buf, ')');
+                if (rp && rp[1] == ' ') state = rp[2];
+            }
+        }
+        if (state == 'T' || state == 't') { stale_since = 0; continue; }
+        struct stat st;
+        long long age = -1;
+        if (stat(HAL_PLAY_BEAT, &st) == 0) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            age = (ts.tv_sec - st.st_mtim.tv_sec) * 1000LL +
+                  (ts.tv_nsec - st.st_mtim.tv_nsec) / 1000000;
+        }
+        if (age >= 0 && age < 6000) { stale_since = 0; continue; }
+        if (!stale_since) stale_since = now_ms();
+        if (now_ms() - stale_since < 1000) continue;
+        logf_("hal-play VERDICT watchdog: HAL write blocked, "
+              "heartbeat age=%lld ms, writer state=%c -- DMA not "
+              "consuming below the HAL; killing writer pid=%d",
+              age, state, (int)parent);
+        log_pcm_status("watchdog-kill");
+        kill(parent, SIGTERM);
+        for (int i = 0; i < 20 && kill(parent, 0) == 0; i++)
+            usleep(100000);
+        if (kill(parent, 0) == 0) kill(parent, SIGKILL);
+        _exit(0);
+    }
+}
+static void hal_watchdog_stop(pid_t pid) {
+    if (pid <= 0) return;
+    kill(pid, SIGTERM);
+    int st;
+    waitpid(pid, &st, 0);
+}
+
+/* hal-play writer state: staging accumulator so every HAL
+ * write is exactly one get_buffer_size() chunk (final partial
+ * chunk silence-padded), 64-byte aligned, like AudioFlinger. */
+struct hal_writer {
+    struct hal_opened *o;
+    short *stage;            /* chunk_frames * 2, aligned */
+    unsigned chunk_frames, staged;
+    unsigned long long accepted;   /* frames HAL took */
+    unsigned long long presented;  /* presentation pos, if real */
+    long long first_write_ms;      /* pacing epoch */
+    long long last_log_ms;
+    unsigned writes;
+    int failed;              /* sticky: write error / no pacing */
+};
+static int hal_writer_flush(struct hal_writer *w) {
+    if (!w->staged) return 0;
+    if (w->staged < w->chunk_frames) {
+        memset(w->stage + w->staged * 2, 0,
+               (w->chunk_frames - w->staged) * 2 * sizeof(short));
+        logf_("hal-play final chunk padded %u->%u frames",
+              w->staged, w->chunk_frames);
+    }
+    unsigned bytes = w->chunk_frames * 4;
+    unsigned off = 0;
+    hal_beat();
+    if (!w->writes) {
+        logf_("hal-play FIRST WRITE %u bytes (chunk=%u frames "
+              "rate=%u) -- stock HAL path; if the kernel panics "
+              "here, WPE_AUDIO_HAL_WRITE=0 restores mmap-only",
+              bytes, w->chunk_frames, w->o->rate);
+        log_pcm_status("before-first-write");
+        sync();
+    }
+    long long t0 = now_ms();
+    while (off < bytes && !g_play_stop) {
+        long rc = w->o->out->write(w->o->out,
+                                   (char *)w->stage + off,
+                                   bytes - off);
+        long long dt = now_ms() - t0;
+        if (rc < 0) {
+            logf_("hal-play write FAILED rc=%ld errno=%d %s after "
+                  "%lld ms accepted=%llu frames", rc, errno,
+                  strerror(errno), dt, w->accepted);
+            log_pcm_status("write-failed");
+            w->failed = 1;
+            return -1;
+        }
+        if (rc == 0) {
+            /* HAL took nothing: brief wait, then treat a
+             * repeated 0 as failure rather than spin. */
+            static int zero_streak;
+            if (++zero_streak > 50) {
+                logf_("hal-play write returned 0 x50, giving up "
+                      "accepted=%llu", w->accepted);
+                w->failed = 1;
+                return -1;
+            }
+            usleep(10000);
+            hal_beat();
+            continue;
+        }
+        off += (unsigned)rc;
+        if (w->writes < 10 || dt > 1000)
+            logf_("hal-play write #%u rc=%ld/%u dt=%lld ms "
+                  "accepted=%llu latency=%ums", w->writes, rc,
+                  bytes, dt, w->accepted + off / 4,
+                  w->o->out->get_latency
+                      ? w->o->out->get_latency(w->o->out) : 0);
+    }
+    hal_beat();
+    w->writes++;
+    w->accepted += w->chunk_frames;
+    w->staged = 0;
+    if (!w->first_write_ms) {
+        w->first_write_ms = now_ms();
+        w->last_log_ms = w->first_write_ms;
+        log_pcm_status("after-first-write");
+    }
+    /* Pacing check: a consuming HAL blocks once its ring is
+     * full, so accepted frames cannot run far ahead of wall
+     * clock. Instant-return writes that race >2 s ahead of
+     * real time are dropping/not consuming -- abort to the
+     * mmap fallback instead of racing the progress bar. The
+     * first chunk(s) are burst credit (ring fill). */
+    long long elapsed = now_ms() - w->first_write_ms;
+    unsigned long long ahead_limit =
+        (unsigned long long)elapsed * w->o->rate / 1000 +
+        2ULL * w->o->rate + 4ULL * w->chunk_frames;
+    if (w->accepted > ahead_limit && elapsed > 300) {
+        logf_("hal-play VERDICT write not pacing: accepted=%llu "
+              "frames (%.1f s) in %lld ms -- HAL accepting "
+              "without consuming; aborting to mmap fallback",
+              w->accepted, (double)w->accepted / w->o->rate,
+              elapsed);
+        log_pcm_status("not-pacing");
+        w->failed = 1;
+        return -1;
+    }
+    if (now_ms() - w->last_log_ms >= 5000) {
+        w->last_log_ms = now_ms();
+        unsigned long long pres = 0;
+        struct timespec pts = {0};
+        int prc = w->o->out->get_presentation_position
+            ? w->o->out->get_presentation_position(w->o->out, &pres,
+                                                   &pts)
+            : -999;
+        if (prc == 0 && pres > 0 && pres <= w->accepted)
+            w->presented = pres;
+        logf_("hal-play accepted=%llu (%.1f s) elapsed=%lld ms "
+              "latency=%ums presentation rc=%d frames=%llu",
+              w->accepted, (double)w->accepted / w->o->rate,
+              elapsed,
+              w->o->out->get_latency
+                  ? w->o->out->get_latency(w->o->out) : 0,
+              prc, pres);
+        log_pcm_status("playing");
+    }
+    return 0;
+}
+/* Writer callback shape shared with the mmap writer below. */
+static long hal_writer_write(void *ctx, const short *buf,
+                             unsigned frames) {
+    struct hal_writer *w = ctx;
+    unsigned done = 0;
+    while (done < frames && !g_play_stop) {
+        unsigned take = w->chunk_frames - w->staged;
+        if (take > frames - done) take = frames - done;
+        memcpy(w->stage + w->staged * 2, buf + done * 2,
+               take * 2 * sizeof(short));
+        w->staged += take;
+        done += take;
+        if (w->staged == w->chunk_frames &&
+            hal_writer_flush(w) < 0)
+            return -1;
+    }
+    return (long)done;
+}
+
 #define HAL_ROUTE_READY "/tmp/skyward-hal-route.ready"
 #define HAL_ROUTE_CMD "/tmp/skyward-hal-route.cmd"
 
@@ -3087,106 +3506,21 @@ static void hal_route_stop_handler(int sig) {
 /* `audio-probe hal-route`: dlopen audio.primary with the fixed
  * libpath already in our environment (parent re-exec), open
  * device + speaker stream, hold the route, obey standby/close
- * commands from the parent via the cmd file. */
+ * commands from the parent via the cmd file. Fallback path
+ * only since media37 (hal-play writes through the stream). */
 static int hal_route_child(void) {
     signal(SIGTERM, hal_route_stop_handler);
     signal(SIGINT, hal_route_stop_handler);
     logf_("hal-route start pid=%d LD_LIBRARY_PATH=%s", (int)getpid(),
           getenv("LD_LIBRARY_PATH") ?: "");
-    static const char *const dirs[] = {
-        "/vendor/lib64/hw", "/vendor/lib/hw", NULL
-    };
-    char so[1024] = {0};
-    for (int di = 0; dirs[di] && !so[0]; di++) {
-        ap_dir *d = ap_opendir(dirs[di]);
-        if (!d) continue;
-        struct dirent *e;
-        while ((e = ap_readdir(d)) != NULL) {
-            if (name_has(e->d_name, "audio.primary.") &&
-                strstr(e->d_name, ".so")) {
-                snprintf(so, sizeof(so), "%s/%s", dirs[di], e->d_name);
-                break;
-            }
-        }
-        ap_closedir(d);
-    }
-    if (!so[0]) {
-        logf_("hal-route: no audio.primary.*.so in /vendor/lib64/hw");
-        hal_route_ready_write("failed no-audio.primary");
+    struct hal_opened o;
+    char phase[64];
+    if (hal_open_stream("hal-route", &o, phase, sizeof(phase)) < 0) {
+        hal_route_ready_write(phase);
         return 3;
     }
-    dlerror();
-    void *h = dlopen(so, RTLD_NOW | RTLD_LOCAL);
-    logf_("hal-route dlopen %s -> %p %s", so, h,
-          h ? "" : (dlerror() ?: "?"));
-    if (!h) {
-        hal_route_ready_write("failed dlopen");
-        return 3;
-    }
-    struct hal_hw_module *mod =
-        (struct hal_hw_module *)dlsym(h, "HMI");
-    logf_("hal-route HMI=%p id=%s name=%s module_api=0x%x", (void *)mod,
-          mod ? mod->id : "?", mod ? mod->name : "?",
-          mod ? mod->module_api_version : 0);
-    if (!mod || !mod->methods || !mod->methods->open) {
-        hal_route_ready_write("failed no-HMI-open");
-        return 3;
-    }
-    struct hal_hw_device *raw = NULL;
-    int rc = mod->methods->open(mod, "audio_hw_if", &raw);
-    logf_("hal-route module open audio_hw_if rc=%d dev=%p", rc,
-          (void *)raw);
-    if (rc != 0 || !raw) {
-        hal_route_ready_write("failed module-open");
-        return 3;
-    }
-    g_hal_dev = (struct hal_audio_hw_device *)raw;
-    logf_("hal-route dev version=0x%x supported_devices=0x%x",
-          raw->version, g_hal_dev->supported_devices);
-    if (g_hal_dev->init_check)
-        logf_("hal-route init_check rc=%d",
-              g_hal_dev->init_check(g_hal_dev));
-    if (g_hal_dev->set_mode)
-        logf_("hal-route set_mode(NORMAL) rc=%d",
-              g_hal_dev->set_mode(g_hal_dev, 0));
-    if (g_hal_dev->set_master_volume)
-        logf_("hal-route set_master_volume(1.0) rc=%d",
-              g_hal_dev->set_master_volume(g_hal_dev, 1.0f));
-    struct hal_audio_config cfg;
-    memset(&cfg, 0, sizeof(cfg));
-    cfg.sample_rate = 48000;
-    cfg.channel_mask = 0x3; /* AUDIO_CHANNEL_OUT_STEREO */
-    cfg.format = 0x1;       /* AUDIO_FORMAT_PCM_16_BIT */
-    /* AUDIO_DEVICE_OUT_SPEAKER=0x2, AUDIO_OUTPUT_FLAG_PRIMARY=0x1 */
-    rc = g_hal_dev->open_output_stream(g_hal_dev, 1, 0x2, 0x1, &cfg,
-                                       &g_hal_out, NULL);
-    logf_("hal-route open_output_stream speaker 48k stereo rc=%d "
-          "out=%p cfg.rate=%u mask=0x%x fmt=%d frame_count=%u",
-          rc, (void *)g_hal_out, cfg.sample_rate, cfg.channel_mask,
-          cfg.format, cfg.frame_count);
-    if (rc != 0 || !g_hal_out) {
-        hal_route_ready_write("failed open-output-stream");
-        if (raw->close) raw->close(raw);
-        return 3;
-    }
-    if (g_hal_out->common.set_parameters)
-        logf_("hal-route stream set_parameters routing=2 rc=%d",
-              g_hal_out->common.set_parameters(g_hal_out, "routing=2"));
-    if (g_hal_out->set_volume)
-        logf_("hal-route stream set_volume(1,1) rc=%d",
-              g_hal_out->set_volume(g_hal_out, 1.0f, 1.0f));
-    if (g_hal_out->common.get_sample_rate)
-        logf_("hal-route stream rate=%u channels=0x%x buffer=%zu "
-              "latency=%u device=0x%x",
-              g_hal_out->common.get_sample_rate(g_hal_out),
-              g_hal_out->common.get_channels
-                  ? g_hal_out->common.get_channels(g_hal_out) : 0,
-              g_hal_out->common.get_buffer_size
-                  ? g_hal_out->common.get_buffer_size(g_hal_out) : 0,
-              g_hal_out->get_latency
-                  ? g_hal_out->get_latency(g_hal_out) : 0,
-              g_hal_out->common.get_device
-                  ? g_hal_out->common.get_device(g_hal_out) : 0);
+    g_hal_dev = o.dev;
+    g_hal_out = o.out;
     logf_("hal-route stream open, route held; write() never called");
     hal_route_ready_write("stream-open");
     char last_cmd[64] = {0};
@@ -3200,12 +3534,13 @@ static int hal_route_child(void) {
                               ? g_hal_out->common.standby(g_hal_out)
                               : -1;
                 logf_("hal-route standby rc=%d", src);
-                char phase[64];
-                snprintf(phase, sizeof(phase), "standby rc=%d", src);
-                hal_route_ready_write(phase);
+                char ph[64];
+                snprintf(ph, sizeof(ph), "standby rc=%d", src);
+                hal_route_ready_write(ph);
             } else if (!strcmp(cmd, "close") && g_hal_out) {
                 g_hal_dev->close_output_stream(g_hal_dev, g_hal_out);
                 g_hal_out = NULL;
+                o.out = NULL;
                 logf_("hal-route stream closed, device held");
                 hal_route_ready_write("stream-closed");
             } else if (!strcmp(cmd, "exit")) {
@@ -3214,11 +3549,8 @@ static int hal_route_child(void) {
         }
         usleep(50000);
     }
-    if (g_hal_out) {
-        g_hal_dev->close_output_stream(g_hal_dev, g_hal_out);
-        g_hal_out = NULL;
-    }
-    if (raw->close) logf_("hal-route device close rc=%d", raw->close(raw));
+    hal_close_stream("hal-route", &o);
+    g_hal_out = NULL;
     hal_route_ready_write("exited");
     logf_("hal-route done");
     return 0;
@@ -3537,6 +3869,7 @@ static long decoder_pull(struct decoder *d, short *buf, unsigned frames) {
                     d->mp3_final = 1;
                     break;
                 }
+                hal_beat(); /* download wait is not a HAL stall */
                 usleep(100000);
             }
             if (d->mp3_pos >= d->mp3_len) break;
@@ -3578,10 +3911,258 @@ static void play_pos_write(unsigned pos_sec, unsigned dur_sec) {
     fclose(f);
 }
 
+/* Generic decode->resample->write loop shared by the media37
+ * HAL writer and the media36 mmap writer. Progress is driven
+ * by the writer's progress_frames() -- frames actually accepted
+ * (HAL: minus reported latency, or presentation position;
+ * mmap: committed to the ring) -- never by decode position, so
+ * the bar cannot race ahead of consumption or sit at 0:00
+ * while frames are being taken. */
+struct play_writer {
+    void *ctx;
+    long (*write)(void *ctx, const short *buf, unsigned frames);
+    unsigned long long (*progress_frames)(void *ctx);
+    int (*finish)(void *ctx); /* flush tail; may be NULL */
+    unsigned rate;
+};
+static int play_stream_loop(struct decoder *d, struct play_writer *w,
+                            unsigned start_sec, unsigned *dur_sec) {
+    static short in_buf[8192 * 2];
+    static short out_buf[8192 * 2];
+    unsigned in_have = 0;
+    double pos = 0.0;
+    double step = (double)d->rate / (double)w->rate;
+    short last_l = 0, last_r = 0;
+    int eof = 0, rc = 0;
+    unsigned long long produced_total = 0;
+    long long t0 = now_ms(), last_log = t0, last_pos = 0;
+    while (!g_play_stop) {
+        unsigned produced = 0;
+        while (produced < 4096 && !g_play_stop) {
+            if ((unsigned)pos >= in_have) {
+                if (eof) break;
+                long got = decoder_pull(d, in_buf, 8192);
+                if (got <= 0) { eof = 1; break; }
+                if (in_have > 0) {
+                    unsigned at = in_have - 1;
+                    last_l = in_buf[at * d->channels];
+                    last_r = d->channels == 2 ? in_buf[at * 2 + 1]
+                                              : last_l;
+                }
+                pos -= in_have;
+                if (pos < 0) pos = 0;
+                in_have = (unsigned)got;
+                continue;
+            }
+            unsigned i0 = (unsigned)pos;
+            double frac = pos - i0;
+            short l0 = i0 == 0 && produced_total ? last_l
+                       : in_buf[i0 * d->channels];
+            short r0 = d->channels == 2
+                ? (i0 == 0 && produced_total ? last_r
+                                             : in_buf[i0 * 2 + 1])
+                : l0;
+            unsigned i1 = i0 + 1 < in_have ? i0 + 1 : i0;
+            short l1 = in_buf[i1 * d->channels];
+            short r1 = d->channels == 2 ? in_buf[i1 * 2 + 1] : l1;
+            out_buf[produced * 2] =
+                (short)(l0 + (l1 - l0) * frac);
+            out_buf[produced * 2 + 1] =
+                (short)(r0 + (r1 - r0) * frac);
+            produced++;
+            pos += step;
+        }
+        if (produced == 0) break;
+        produced_total += produced;
+        if (w->write(w->ctx, out_buf, produced) < 0) {
+            logf_("play: writer failed after %llu produced frames",
+                  produced_total);
+            rc = -1;
+            break;
+        }
+        hal_beat();
+        if (now_ms() - last_pos > 500) {
+            last_pos = now_ms();
+            unsigned at = start_sec +
+                (unsigned)(w->progress_frames(w->ctx) / w->rate);
+            if (!*dur_sec && d->kind == 3 && d->mp3_bitrate_kbps &&
+                d->mp3_final)
+                *dur_sec = at;
+            play_pos_write(at, *dur_sec);
+        }
+        if (now_ms() - last_log > 10000) {
+            last_log = now_ms();
+            logf_("play: progress %llu frames (%.1f s) elapsed=%lld ms",
+                  w->progress_frames(w->ctx),
+                  (double)w->progress_frames(w->ctx) / w->rate,
+                  now_ms() - t0);
+        }
+        if (eof && (unsigned)pos >= in_have) break;
+    }
+    if (rc == 0 && w->finish && !g_play_stop)
+        rc = w->finish(w->ctx);
+    /* Final position from accepted frames, even on stop. */
+    play_pos_write(start_sec +
+                       (unsigned)(w->progress_frames(w->ctx) / w->rate),
+                   *dur_sec);
+    logf_("play: loop done rc=%d progress=%llu frames (%.1f s) "
+          "stop=%d elapsed=%lld ms", rc, w->progress_frames(w->ctx),
+          (double)w->progress_frames(w->ctx) / w->rate,
+          (int)g_play_stop, now_ms() - t0);
+    return rc;
+}
+
+static unsigned long long hal_progress_frames(void *ctx) {
+    struct hal_writer *w = ctx;
+    if (w->presented > 0) return w->presented;
+    unsigned long long lat =
+        (unsigned long long)w->o->latency_ms * w->o->rate / 1000;
+    return w->accepted > lat ? w->accepted - lat : 0;
+}
+static int hal_finish(void *ctx) {
+    struct hal_writer *w = ctx;
+    int rc = hal_writer_flush(w); /* padded final chunk */
+    if (rc == 0 && w->o->out->drain) {
+        /* AUDIO_DRAIN_ALL=0; bounded by watchdog heartbeat:
+         * beat before, drain should return within latency. */
+        hal_beat();
+        logf_("hal-play drain rc=%d",
+              w->o->out->drain(w->o->out, 0));
+        hal_beat();
+    } else if (rc == 0) {
+        usleep((useconds_t)(w->o->latency_ms + 200) * 1000);
+    }
+    return rc;
+}
+struct mmap_writer { struct mmap_out *out; unsigned long long base; };
+static long mmap_writer_write(void *ctx, const short *buf,
+                              unsigned frames) {
+    struct mmap_writer *m = ctx;
+    return mmap_out_write(m->out, buf, frames);
+}
+static unsigned long long mmap_progress_frames(void *ctx) {
+    struct mmap_writer *m = ctx;
+    return m->out->frames_written > m->base
+        ? m->out->frames_written - m->base : 0;
+}
+
+/* media37 primary path: write through the HAL stream in this
+ * process. Attempt 1 stands alone (single HAL instance; an
+ * audioserver that also opens the primary device would contend
+ * for the same FE -- a plausible media36 confound). Only if
+ * the stream cannot even open do we spawn the vendor HAL
+ * service + audioserver and retry once, in case this HAL
+ * build needs its HIDL service up. Returns 1 where the song
+ * played out or the user stopped it (no fallback), 0 where
+ * the HAL path failed and the mmap sweep should take over
+ * from wherever the decoder reached (*played_sec advances the
+ * progress offset). */
+static int hal_play_attempt(struct decoder *d, unsigned start_sec,
+                            unsigned *dur_sec, unsigned *played_sec) {
+    *played_sec = 0;
+    logf_("hal-play attempt: hal-service running=%d audioserver "
+          "running=%d LD_LIBRARY_PATH=%s",
+          process_running("android.hardware.audio"),
+          process_running("audioserver"),
+          getenv("LD_LIBRARY_PATH") ?: "");
+    struct hal_opened o;
+    char phase[64];
+    if (hal_open_stream("hal-play", &o, phase, sizeof(phase)) < 0) {
+        logf_("hal-play open failed (%s); spawning HAL service + "
+              "audioserver and retrying once", phase);
+        hal_spawn();
+        audioserver_spawn();
+        logf_("hal-play retry: hal-service alive=%d audioserver "
+              "alive=%d", g_hal_alive, g_audioserver_alive);
+        if (hal_open_stream("hal-play", &o, phase, sizeof(phase)) < 0) {
+            logf_("hal-play VERDICT stream open failed twice (%s) "
+                  "-- mmap fallback", phase);
+            return 0;
+        }
+    }
+    if (!o.out->write) {
+        logf_("hal-play VERDICT stream has no write() -- mmap "
+              "fallback");
+        hal_close_stream("hal-play", &o);
+        return 0;
+    }
+    struct hal_writer w;
+    memset(&w, 0, sizeof(w));
+    w.o = &o;
+    w.chunk_frames = o.buffer_bytes / 4;
+    if (w.chunk_frames < 256) w.chunk_frames = 1024;
+    if (w.chunk_frames > 16384) w.chunk_frames = 16384;
+    void *stage = NULL;
+    if (posix_memalign(&stage, 64,
+                       (size_t)w.chunk_frames * 4) != 0 || !stage) {
+        logf_("hal-play staging alloc FAILED -- mmap fallback");
+        hal_close_stream("hal-play", &o);
+        return 0;
+    }
+    w.stage = stage;
+    logf_("hal-play writing via HAL: rate=%u buffer=%u chunk=%u "
+          "frames latency=%ums stage=%p align64=%d", o.rate,
+          o.buffer_bytes, w.chunk_frames, o.latency_ms, stage,
+          (int)(((uintptr_t)stage & 63) == 0));
+    pid_t watchdog = hal_watchdog_start();
+    struct play_writer pw = { &w, hal_writer_write,
+                              hal_progress_frames, hal_finish,
+                              o.rate };
+    int rc = play_stream_loop(d, &pw, start_sec, dur_sec);
+    hal_watchdog_stop(watchdog);
+    *played_sec = (unsigned)(w.accepted / o.rate);
+    logf_("hal-play done rc=%d accepted=%llu frames (%.1f s) "
+          "writes=%u failed=%d stop=%d", rc, w.accepted,
+          (double)w.accepted / o.rate, w.writes, w.failed,
+          (int)g_play_stop);
+    log_pcm_status("hal-play-done");
+    hal_close_stream("hal-play", &o);
+    free(stage);
+    if (rc == 0 || g_play_stop) return 1;
+    logf_("hal-play VERDICT write path failed after %us -- mmap "
+          "fallback from decoder position", *played_sec);
+    return 0;
+}
+
+static void decoder_close(struct decoder *d) {
+    if (d->kind == 1) drwav_uninit(&d->wav);
+    if (d->kind == 2 && d->flac) drflac_close(d->flac);
+    if (d->mp3_file) fclose(d->mp3_file);
+    free(d->mp3_data);
+}
+
 static int play_file(const char *path, unsigned start_sec,
                      unsigned known_dur_sec) {
-    signal(SIGTERM, play_stop_handler);
-    signal(SIGINT, play_stop_handler);
+    /* media37: re-exec self with the fixed LD_LIBRARY_PATH so
+     * dlopen(audio.primary) resolves its system libs (bionic
+     * reads the variable at linker init). exec keeps our pid,
+     * so the UI's SIGSTOP pause / SIGTERM stop still address
+     * the writer. WPE_AUDIO_HAL_WRITE=0 skips HAL write (and
+     * the re-exec) entirely: mmap-only escape hatch. */
+    if (!getenv("WPE_AUDIO_HAL_PLAY_REEXEC") &&
+        !env_off("WPE_AUDIO_HAL_WRITE")) {
+        char libpath[4096], a_start[16], a_dur[16];
+        hal_libpath(2, libpath, sizeof(libpath));
+        snprintf(a_start, sizeof(a_start), "%u", start_sec);
+        snprintf(a_dur, sizeof(a_dur), "%u", known_dur_sec);
+        setenv("WPE_AUDIO_HAL_PLAY_REEXEC", "1", 1);
+        setenv("LD_LIBRARY_PATH", libpath, 1);
+        unsetenv("LD_PRELOAD");
+        logf_("play: re-exec for HAL libpath pid=%d LD_LIBRARY_PATH=%s",
+              (int)getpid(), libpath);
+        execl("/proc/self/exe", "audio-probe", "play", path,
+              a_start, a_dur, (char *)NULL);
+        logf_("play: re-exec FAILED errno=%d %s; continuing "
+              "in-process (dlopen may still resolve)", errno,
+              strerror(errno));
+    }
+    /* No SA_RESTART: SIGTERM must interrupt a HAL write blocked
+     * in the kernel, not just set the flag behind it. */
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = play_stop_handler;
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
     struct decoder d;
     memset(&d, 0, sizeof(d));
     if (has_ext(path, ".wav")) {
@@ -3689,6 +4270,23 @@ static int play_file(const char *path, unsigned start_sec,
     logf_("play: dur=%us (known=%u) pos file written before sweep",
           dur_sec, known_dur_sec);
 
+    /* media37 primary: write through the HAL stream itself.
+     * Only on failure does the media36 route+sweep below run. */
+    if (!env_off("WPE_AUDIO_HAL_WRITE")) {
+        unsigned played_sec = 0;
+        if (hal_play_attempt(&d, start_sec, &dur_sec, &played_sec)) {
+            decoder_close(&d);
+            return 0;
+        }
+        if (g_play_stop) { decoder_close(&d); return 0; }
+        start_sec += played_sec;
+        play_pos_write(start_sec, dur_sec);
+        logf_("play: HAL write path failed, mmap fallback at +%us",
+              start_sec);
+    } else {
+        logf_("play: WPE_AUDIO_HAL_WRITE=0, mmap-only path");
+    }
+
     /* media36 HAL route: vendor HAL service first, then the
      * legacy audio.primary stream held open by the hal-route
      * helper (route/ADSP init applied by the HAL itself), then
@@ -3750,80 +4348,14 @@ static int play_file(const char *path, unsigned start_sec,
         return 3;
     }
 
-    /* Streaming linear resample to 48k stereo with phase carry. */
-    static short in_buf[8192 * 2];
-    static short out_buf[8192 * 2];
-    unsigned in_have = 0;
-    double pos = 0.0;
-    double step = (double)d.rate / 48000.0;
-    short last_l = 0, last_r = 0;
-    int eof = 0;
-    long long t0 = now_ms(), last_log = t0, last_pos = 0;
-    while (!g_play_stop) {
-        unsigned produced = 0;
-        while (produced < 4096 && !g_play_stop) {
-            if ((unsigned)pos >= in_have) {
-                if (eof) break;
-                long got = decoder_pull(&d, in_buf, 8192);
-                if (got <= 0) { eof = 1; break; }
-                /* Keep the frame at pos as the interpolation anchor. */
-                if (in_have > 0) {
-                    unsigned at = in_have - 1;
-                    last_l = in_buf[at * d.channels];
-                    last_r = d.channels == 2 ? in_buf[at * 2 + 1] : last_l;
-                }
-                pos -= in_have;
-                if (pos < 0) pos = 0;
-                in_have = (unsigned)got;
-                continue;
-            }
-            unsigned i0 = (unsigned)pos;
-            double frac = pos - i0;
-            short l0 = i0 == 0 && out.frames_written ? last_l
-                       : in_buf[i0 * d.channels];
-            short r0 = d.channels == 2
-                ? (i0 == 0 && out.frames_written ? last_r : in_buf[i0 * 2 + 1])
-                : l0;
-            unsigned i1 = i0 + 1 < in_have ? i0 + 1 : i0;
-            short l1 = in_buf[i1 * d.channels];
-            short r1 = d.channels == 2 ? in_buf[i1 * 2 + 1] : l1;
-            out_buf[produced * 2] =
-                (short)(l0 + (l1 - l0) * frac);
-            out_buf[produced * 2 + 1] =
-                (short)(r0 + (r1 - r0) * frac);
-            produced++;
-            pos += step;
-        }
-        if (produced == 0) break;
-        if (mmap_out_write(&out, out_buf, produced) < 0) {
-            logf_("play: mmap write failed");
-            break;
-        }
-        if (now_ms() - last_pos > 500) {
-            last_pos = now_ms();
-            unsigned at = start_sec +
-                (unsigned)(out.frames_written / 48000);
-            if (!dur_sec && d.kind == 3 && d.mp3_bitrate_kbps &&
-                d.mp3_final)
-                dur_sec = at;
-            play_pos_write(at, dur_sec);
-        }
-        if (now_ms() - last_log > 10000) {
-            last_log = now_ms();
-            logf_("play: %llu frames (%.1f s) written",
-                  out.frames_written, out.frames_written / 48000.0);
-        }
-        if (eof && (unsigned)pos >= in_have) break;
-    }
-    logf_("play: done frames=%llu (%.1f s) stop=%d elapsed=%lld ms",
-          out.frames_written, out.frames_written / 48000.0,
-          (int)g_play_stop, now_ms() - t0);
+    /* Fallback: same decode loop, mmap writer at 48k. */
+    struct mmap_writer mw = { &out, out.frames_written };
+    struct play_writer pw = { &mw, mmap_writer_write,
+                              mmap_progress_frames, NULL, 48000 };
+    play_stream_loop(&d, &pw, start_sec, &dur_sec);
     mmap_out_close(&out, 1);
     hal_route_end(hal_helper);
-    if (d.kind == 1) drwav_uninit(&d.wav);
-    if (d.kind == 2) drflac_close(d.flac);
-    if (d.mp3_file) fclose(d.mp3_file);
-    free(d.mp3_data);
+    decoder_close(&d);
     return 0;
 }
 

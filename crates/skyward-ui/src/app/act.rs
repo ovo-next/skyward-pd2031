@@ -103,7 +103,7 @@ impl App {
                     && self.state.music_online_status.is_empty()
                 {
                     self.state.music_online_status =
-                        "正在搜索在线音乐（酷我/酷狗）…".to_string();
+                        "正在搜索网易云免费音乐…".to_string();
                     return vec![Effect::MusicSearch(
                         self.state.music_query.to_string(),
                     )];
@@ -1526,7 +1526,7 @@ impl App {
                     if self.state.music_filter == MusicFilter::Online =>
                 {
                     self.state.music_online_status =
-                        "正在搜索在线音乐（酷我/酷狗）…".to_string();
+                        "正在搜索网易云免费音乐…".to_string();
                     self.refresh();
                     return vec![Effect::MusicSearch(
                         self.state.music_query.to_string(),

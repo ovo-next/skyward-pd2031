@@ -3336,16 +3336,17 @@ impl Pages<'_> {
     /// Play `path` with the mmap player, replacing any song already
     /// loaded. The player's stderr goes to the recovery log through
     /// kmsg-tagged lines it writes itself. An online song's path
-    /// is `kuwo:<id>` / `kugou:<hash>`: its stream address is
-    /// resolved on a thread (rotating past trial clips), then
-    /// streamed into the cache file while the player decodes it.
+    /// is `netease:<id>`: its stream address is resolved on a
+    /// thread (rotating past any that fail), then streamed into
+    /// the cache file while the player decodes it.
     fn music_play(&mut self, path: &str) {
         self.music_stop();
         self.music_dur = self.app.music_song_dur(path);
-        if path.starts_with("kuwo:") || path.starts_with("kugou:") {
+        if path.starts_with("netease:") {
             // Candidates from the tapped song onward, at most
-            // five: a trial clip rotates to the next one instead
-            // of playing 30 s and stopping.
+            // five: a stream that fails (or turns out to be a
+            // trial clip after all) rotates to the next free
+            // song instead of stopping.
             let online = self.app.music_online_songs();
             let at = online.iter().position(|s| s.path == path).unwrap_or(0);
             let candidates: Vec<MusicSong> =
@@ -3377,8 +3378,9 @@ impl Pages<'_> {
                         return;
                     }
                     let (source, id) = match song.path.split_once(':') {
-                        Some(("kuwo", id)) => (Source::Kuwo, id.to_string()),
-                        Some(("kugou", id)) => (Source::Kugou, id.to_string()),
+                        Some(("netease", id)) => {
+                            (Source::Netease, id.to_string())
+                        }
                         _ => continue,
                     };
                     let ask = OnlineSong {
@@ -3487,7 +3489,7 @@ impl Pages<'_> {
                     }
                 }
                 let _ = tx.send(MusicMsg::Status(
-                    "这几首都是试听版或取流失败，换个关键词或点后面的歌试试"
+                    "这几首取流失败，换个关键词或点后面的歌试试"
                         .to_string(),
                 ));
             });
@@ -3522,7 +3524,7 @@ impl Pages<'_> {
         }
     }
 
-    /// Search online music (Kuwo, Kugou fallback) on a thread;
+    /// Search NetEase free music on a thread;
     /// results land via `music_told`. The full error goes to the
     /// log; the status line carries it whole too (the page wraps
     /// it), with a plain timeout message where that is the cause.
@@ -3542,7 +3544,7 @@ impl Pages<'_> {
                     let source = found
                         .first()
                         .map(|s| s.source.label())
-                        .unwrap_or("酷我");
+                        .unwrap_or("网易云");
                     let songs: Vec<MusicSong> = found
                         .into_iter()
                         .map(|s| MusicSong {
@@ -3556,10 +3558,14 @@ impl Pages<'_> {
                         })
                         .collect();
                     let status = if songs.is_empty() {
-                        "没搜到，换个关键词（歌名/歌手）".to_string()
+                        // Search lists completely free songs
+                        // only, so an empty answer usually
+                        // means everything found was VIP/paid.
+                        "没搜到免费版（VIP/付费歌已过滤），换个关键词（歌名/歌手）"
+                            .to_string()
                     } else {
                         format!(
-                            "{} 首 · {}在线音乐，点播在线流（试听版会自动跳过）",
+                            "{} 首 · {}免费音乐（已过滤 VIP/试听），点播在线流",
                             songs.len(),
                             source
                         )

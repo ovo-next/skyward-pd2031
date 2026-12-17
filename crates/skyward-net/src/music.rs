@@ -1,25 +1,27 @@
-//! Online music: search and stream from domestic sources.
+//! Online music: search and stream completely free songs.
 //!
-//! Source choice (media36): Openverse/Jamendo (media35) does not
-//! load on ovo's network in mainland China, so the primary source
-//! is Kuwo and the fallback Kugou, both reachable domestically
-//! and both answering without an account or cookie:
+//! Source choice (media37): NetEase Cloud Music only. Kuwo /
+//! Kugou (media36) kept handing out 30 s trial clips for paid
+//! tracks and the player had to rotate past them; ovo asked
+//! for a completely free source instead, so there is no
+//! fallback to a source that lists paid songs at all.
 //!
-//! - Kuwo search: `search.kuwo.cn/r.s` (abslist NAME / ARTIST /
-//!   ALBUM / DURATION / MUSICRID); stream address from
-//!   `antiserver.kuwo.cn/anti.s?type=convert_url&format=mp3`,
-//!   which answers plain text. `br=320kmp3` is deliberately NOT
-//!   asked for: it returns a 30 s trial clip. Even without it,
-//!   paid tracks resolve to a trial clip, so every resolved
-//!   address is probed with `Range: bytes=0-511` and the
-//!   Content-Range total is compared against the song length:
-//!   a full mp3 is at least ~64 kbit/s (8000 B/s), a trial is
-//!   far smaller. Trials are reported as such so the caller can
-//!   rotate to the next candidate instead of playing 30 s.
-//! - Kugou fallback: `mobiles.kugou.com/api/v3/search/song`,
-//!   then `m.kugou.com/app/i/getSongInfo.php?cmd=playInfo`;
-//!   only `pay_type=0` songs are listed, and the resolved
-//!   address gets the same trial probe.
+//! - Search: `music.163.com/api/cloudsearch/pc` answers
+//!   without an account or cookie. Each hit carries `fee`
+//!   (0 free, 8 free at lower quality, 1 VIP) and
+//!   `privilege.pl` (the playable bitrate ceiling, 0 where
+//!   the song may not be played at all). Only `fee` 0/8 with
+//!   `pl > 0` is listed, so nothing in the list is a trial
+//!   or a VIP song; a search whose hits are all paid simply
+//!   comes back empty.
+//! - Stream: `music.163.com/song/media/outer/url?id=<id>.mp3`
+//!   redirects to the mp3 on `*.music.126.net`, which honours
+//!   Range. As a belt-and-braces check the resolved address
+//!   is still probed with `Range: bytes=0-511` and the
+//!   Content-Range total compared against the song length
+//!   (a full mp3 is at least ~64 kbit/s = 8000 B/s), so if a
+//!   song's rights change between search and tap the caller
+//!   rotates to the next free song instead of playing a clip.
 //!
 //! Names are looked up through the recovery's own resolver
 //! (see `http`), which only ever yields IPv4 addresses, so
@@ -39,38 +41,40 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// The browser identity both sources expect; no cookie is sent.
+/// The browser identity NetEase expects; no cookie is sent.
 const UA: &str = "Mozilla/5.0 (Linux; Android 10; PD2031) \
     AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 \
     Mobile Safari/537.36";
 
-/// Which domestic source a song came from; shown in the UI so
-/// ovo can tell where a result (or a failure) came from.
+/// NetEase's API answers more willingly with its own site as
+/// the referer; the stream host does not mind it either.
+const REFERER: &str = "https://music.163.com/";
+
+/// Which source a song came from; shown in the UI so ovo can
+/// tell where a result (or a failure) came from. NetEase is
+/// the only source now (see the module note), but the type
+/// stays so the label has one home.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
-    Kuwo,
-    Kugou,
+    Netease,
 }
 
 impl Source {
     pub fn label(self) -> &'static str {
         match self {
-            Source::Kuwo => "酷我",
-            Source::Kugou => "酷狗",
+            Source::Netease => "网易云",
         }
     }
     fn tag(self) -> &'static str {
         match self {
-            Source::Kuwo => "kuwo",
-            Source::Kugou => "kugou",
+            Source::Netease => "netease",
         }
     }
 }
 
-/// One online song the search found. The stream address is not
-/// resolved at search time (both sources hand out short-lived
-/// signed addresses); [`resolve`] fetches it when the song is
-/// actually tapped.
+/// One completely free online song the search found. The
+/// stream address is not resolved at search time; [`resolve`]
+/// builds it when the song is actually tapped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OnlineSong {
     pub title: String,
@@ -78,13 +82,13 @@ pub struct OnlineSong {
     pub album: String,
     pub dur_sec: u32,
     pub source: Source,
-    /// Kuwo MUSICRID (`MUSIC_118990`) or Kugou hash.
+    /// The NetEase song id, as text.
     pub id: String,
 }
 
 impl OnlineSong {
     /// The pseudo-path the UI carries for this song, e.g.
-    /// `kuwo:MUSIC_118990`; the runtime resolves it at play time.
+    /// `netease:387516`; the runtime resolves it at play time.
     pub fn path(&self) -> String {
         format!("{}:{}", self.source.tag(), self.id)
     }
@@ -112,21 +116,20 @@ fn encode(text: &str) -> String {
     out
 }
 
-/// Kuwo answers with HTML entities in names (`&amp;` and kin).
-fn unescape(text: &str) -> String {
-    text.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-}
-
 /// A JSON field that may be a string or a number, as text.
-fn field<'a>(obj: &'a serde_json::Value, name: &str) -> Option<String> {
+fn field(obj: &serde_json::Value, name: &str) -> Option<String> {
     match obj.get(name)? {
         serde_json::Value::String(s) if !s.is_empty() => Some(s.clone()),
         serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// A JSON field that may be a number or a numeric string.
+fn number(obj: &serde_json::Value, name: &str) -> Option<i64> {
+    match obj.get(name)? {
+        serde_json::Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
+        serde_json::Value::String(s) => s.trim().parse().ok(),
         _ => None,
     }
 }
@@ -135,6 +138,7 @@ fn get_text(agent: &ureq::Agent, url: &str, what: &str) -> Result<String> {
     let mut response = agent
         .get(url)
         .header("User-Agent", UA)
+        .header("Referer", REFERER)
         .call()
         .with_context(|| format!("ask {what} ({url})"))?;
     let status = response.status();
@@ -148,128 +152,117 @@ fn get_text(agent: &ureq::Agent, url: &str, what: &str) -> Result<String> {
     Ok(body)
 }
 
-/// Search Kuwo first, Kugou where Kuwo fails or finds nothing.
-/// Both failures are reported together, in full, so the log
-/// (and the wrapped UI status) names the real cause. An empty
-/// query browses a popular shelf so the page is never blank.
+/// Search NetEase for completely free songs. An empty query
+/// browses a popular shelf so the page is never blank. Hits
+/// that are VIP, paid or unplayable are filtered out in
+/// [`parse_netease`], so an empty answer can also mean
+/// "everything found was paid" — the UI says so.
 pub fn search(agent: &ureq::Agent, query: &str) -> Result<Vec<OnlineSong>> {
     let q = if query.trim().is_empty() {
         "流行歌曲"
     } else {
         query.trim()
     };
-    match search_kuwo(agent, q) {
-        Ok(songs) if !songs.is_empty() => Ok(songs),
-        Ok(_) => search_kugou(agent, q)
-            .map_err(|e| anyhow::anyhow!("酷我没搜到；酷狗也失败：{e:#}")),
-        Err(kuwo_err) => search_kugou(agent, q).map_err(|kugou_err| {
-            anyhow::anyhow!("酷我失败：{kuwo_err:#}；酷狗失败：{kugou_err:#}")
-        }),
+    // Ask for more than the list shows: the free filter below
+    // throws the paid hits away, and a page of twenty can
+    // leave only a handful of free songs standing.
+    let url = format!(
+        "https://music.163.com/api/cloudsearch/pc?s={}&type=1&offset=0&limit=50",
+        encode(q)
+    );
+    let body = get_text(agent, &url, "网易云搜索")?;
+    parse_netease(&body)
+}
+
+/// Whether a search hit is completely free to play in full:
+/// `fee` 0 (free) or 8 (free at lower quality) — never 1
+/// (VIP) — and a playable bitrate ceiling `privilege.pl`
+/// above zero. A hit with no privilege block cannot prove
+/// itself free, so it is not listed either.
+fn completely_free(hit: &serde_json::Value) -> bool {
+    matches!(number(hit, "fee"), Some(0 | 8))
+        && hit
+            .get("privilege")
+            .and_then(|p| number(p, "pl"))
+            .is_some_and(|pl| pl > 0)
+}
+
+fn parse_netease(body: &str) -> Result<Vec<OnlineSong>> {
+    let answer: serde_json::Value =
+        serde_json::from_str(body).context("parse 网易云搜索 answer")?;
+    if let Some(code) = number(&answer, "code").filter(|&code| code != 200) {
+        bail!("网易云搜索 answered code={code}");
     }
-}
-
-fn search_kuwo(agent: &ureq::Agent, query: &str) -> Result<Vec<OnlineSong>> {
-    let url = format!(
-        "https://search.kuwo.cn/r.s?client=kt&all={}&pn=0&rn=20\
-         &uid=794762570&ver=kwplayer_ar_9.2.2.1&vipver=1\
-         &show_copyright_off=1&newver=1&ft=music&cluster=0\
-         &strategy=2012&encoding=utf8&rformat=json&vermerge=1&mobi=1",
-        encode(query)
-    );
-    let body = get_text(agent, &url, "酷我搜索")?;
-    parse_kuwo(&body)
-}
-
-fn parse_kuwo(body: &str) -> Result<Vec<OnlineSong>> {
-    let answer: serde_json::Value =
-        serde_json::from_str(body).context("parse 酷我搜索 answer")?;
     let list = answer
-        .get("abslist")
+        .pointer("/result/songs")
         .and_then(|v| v.as_array())
-        .context("酷我搜索 answer has no abslist")?;
+        .context("网易云搜索 answer has no result.songs")?;
     Ok(list
         .iter()
+        .filter(|hit| completely_free(hit))
         .filter_map(|hit| {
+            let id = number(hit, "id").filter(|&id| id > 0)?;
+            // cloudsearch names them ar/al/dt; the older search
+            // shape (artists/album/duration) is read too so a
+            // shape change degrades to blanks, not to nothing.
+            let artists = hit
+                .get("ar")
+                .or_else(|| hit.get("artists"))
+                .and_then(|v| v.as_array())
+                .map(|people| {
+                    people
+                        .iter()
+                        .filter_map(|person| field(person, "name"))
+                        .collect::<Vec<_>>()
+                        .join(" / ")
+                })
+                .unwrap_or_default();
+            let album = hit
+                .get("al")
+                .or_else(|| hit.get("album"))
+                .and_then(|al| field(al, "name"))
+                .unwrap_or_default();
+            let dur_ms = number(hit, "dt")
+                .or_else(|| number(hit, "duration"))
+                .unwrap_or(0)
+                .max(0);
             Some(OnlineSong {
-                title: unescape(&field(hit, "NAME")?),
-                artist: unescape(&field(hit, "ARTIST").unwrap_or_default()),
-                album: unescape(&field(hit, "ALBUM").unwrap_or_default()),
-                dur_sec: field(hit, "DURATION")
-                    .and_then(|d| d.parse().ok())
-                    .unwrap_or(0),
-                source: Source::Kuwo,
-                id: field(hit, "MUSICRID")?,
+                title: field(hit, "name")?,
+                artist: artists,
+                album,
+                // dt is milliseconds; round, do not truncate,
+                // so the progress bar's end matches the song.
+                dur_sec: ((dur_ms + 500) / 1000) as u32,
+                source: Source::Netease,
+                id: id.to_string(),
             })
         })
+        // The list shows a page at a time and rotation walks
+        // it; twenty free songs is plenty of both.
+        .take(20)
         .collect())
 }
 
-fn search_kugou(agent: &ureq::Agent, query: &str) -> Result<Vec<OnlineSong>> {
-    let url = format!(
-        "https://mobiles.kugou.com/api/v3/search/song?format=json\
-         &keyword={}&page=1&pagesize=20",
-        encode(query)
-    );
-    let body = get_text(agent, &url, "酷狗搜索")?;
-    parse_kugou(&body)
+/// The outer stream address for a NetEase song id: it
+/// redirects to the mp3 itself. The id came out of the
+/// search answer (or a pseudo-path), so it must be digits
+/// before it is put in an address.
+fn netease_stream_url(id: &str) -> Result<String> {
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+        bail!("网易云 song id is not a number: {id}");
+    }
+    Ok(format!(
+        "https://music.163.com/song/media/outer/url?id={id}.mp3"
+    ))
 }
 
-fn parse_kugou(body: &str) -> Result<Vec<OnlineSong>> {
-    let answer: serde_json::Value =
-        serde_json::from_str(body).context("parse 酷狗搜索 answer")?;
-    let list = answer
-        .pointer("/data/info")
-        .and_then(|v| v.as_array())
-        .context("酷狗搜索 answer has no data.info")?;
-    Ok(list
-        .iter()
-        // Paid songs resolve to nothing (or a trial); only free
-        // ones are listed at all.
-        .filter(|hit| field(hit, "pay_type").as_deref() == Some("0"))
-        .filter_map(|hit| {
-            Some(OnlineSong {
-                title: unescape(&field(hit, "songname")?),
-                artist: unescape(&field(hit, "singername").unwrap_or_default()),
-                album: unescape(&field(hit, "album_name").unwrap_or_default()),
-                dur_sec: field(hit, "duration")
-                    .and_then(|d| d.parse::<f64>().ok())
-                    .map(|d| d as u32)
-                    .unwrap_or(0),
-                source: Source::Kugou,
-                id: field(hit, "hash")?,
-            })
-        })
-        .collect())
-}
-
-/// Resolve `song` to a stream address and prove it is the full
-/// song, not a trial clip, with a 512-byte Range probe.
+/// Resolve `song` to a stream address and prove it is the
+/// full song, not a trial clip, with a 512-byte Range probe.
+/// Search already listed only completely free songs; the
+/// probe is the guard against rights changing since.
 pub fn resolve(agent: &ureq::Agent, song: &OnlineSong) -> Result<Resolved> {
     let url = match song.source {
-        Source::Kuwo => {
-            // No br=320kmp3: that parameter is what turns the
-            // answer into a 30 s trial.
-            let ask = format!(
-                "https://antiserver.kuwo.cn/anti.s?type=convert_url\
-                 &rid={}&format=mp3&response=url",
-                encode(&song.id)
-            );
-            let body = get_text(agent, &ask, "酷我取流")?;
-            let url = body.trim().to_string();
-            if !url.starts_with("http") {
-                bail!("酷我取流 answered no address: {url}");
-            }
-            url
-        }
-        Source::Kugou => {
-            let ask = format!(
-                "https://m.kugou.com/app/i/getSongInfo.php\
-                 ?cmd=playInfo&hash={}",
-                encode(&song.id)
-            );
-            let body = get_text(agent, &ask, "酷狗取流")?;
-            parse_kugou_play(&body)?
-        }
+        Source::Netease => netease_stream_url(&song.id)?,
     };
     match probe_total(agent, &url) {
         Ok(total) if is_trial(total, song.dur_sec) => Ok(Resolved::Trial(format!(
@@ -282,31 +275,6 @@ pub fn resolve(agent: &ureq::Agent, song: &OnlineSong) -> Result<Resolved> {
         // will not stream either; fail so the caller rotates.
         Err(e) => Err(e.context(format!("probe {} stream", song.source.label()))),
     }
-}
-
-fn parse_kugou_play(body: &str) -> Result<String> {
-    let answer: serde_json::Value =
-        serde_json::from_str(body).context("parse 酷狗取流 answer")?;
-    if field(&answer, "status").as_deref() != Some("1") {
-        bail!(
-            "酷狗取流 status={} errcode={}（多半是付费歌）",
-            field(&answer, "status").unwrap_or_default(),
-            field(&answer, "errcode").unwrap_or_default()
-        );
-    }
-    if let Some(url) = field(&answer, "url").filter(|u| u.starts_with("http")) {
-        return Ok(url);
-    }
-    if let Some(url) = answer
-        .get("backup_url")
-        .and_then(|v| v.as_array())
-        .and_then(|a| a.first())
-        .and_then(|v| v.as_str())
-        .filter(|u| u.starts_with("http"))
-    {
-        return Ok(url.to_string());
-    }
-    bail!("酷狗取流 answered no url/backup_url")
 }
 
 /// A full mp3 runs at least ~64 kbit/s = 8000 B/s; anything
@@ -323,6 +291,7 @@ fn probe_total(agent: &ureq::Agent, url: &str) -> Result<u64> {
     let mut response = agent
         .get(url)
         .header("User-Agent", UA)
+        .header("Referer", REFERER)
         .header("Range", "bytes=0-511")
         .call()
         .with_context(|| format!("probe {url}"))?;
@@ -391,7 +360,10 @@ fn stream_inner(
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<u64> {
     let have = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    let mut ask = agent.get(url).header("User-Agent", UA);
+    let mut ask = agent
+        .get(url)
+        .header("User-Agent", UA)
+        .header("Referer", REFERER);
     if have > 0 {
         ask = ask.header("Range", format!("bytes={have}-"));
     }
@@ -458,44 +430,64 @@ mod tests {
     }
 
     #[test]
-    fn kuwo_abslist_parses() {
-        let body = r#"{"TOTAL":"2","abslist":[
-            {"NAME":"发如雪","ARTIST":"周杰伦","ALBUM":"十一月的萧邦",
-             "DURATION":"299","MUSICRID":"MUSIC_118990"},
-            {"NAME":"A &amp; B","ARTIST":"x","ALBUM":"",
-             "DURATION":187,"MUSICRID":"MUSIC_1"},
-            {"ARTIST":"no name","MUSICRID":"MUSIC_2"}]}"#;
-        let songs = parse_kuwo(body).unwrap();
+    fn netease_lists_only_completely_free_songs() {
+        // The cloudsearch shape: fee 0/8 with privilege.pl > 0
+        // is listed; VIP (fee 1), unplayable (pl 0) and a hit
+        // with no privilege block at all are not, however
+        // famous the song.
+        let body = r#"{"code":200,"result":{"songCount":6,"songs":[
+            {"id":387516,"name":"100种生活","fee":0,"dt":287499,
+             "ar":[{"name":"卢广仲"}],"al":{"name":"100种生活"},
+             "privilege":{"pl":320000,"fee":0}},
+            {"id":2,"name":"低音质免费","fee":8,"dt":187000,
+             "ar":[{"name":"甲"},{"name":"乙"}],"al":{"name":"专辑"},
+             "privilege":{"pl":128000}},
+            {"id":3,"name":"VIP歌","fee":1,"dt":269000,
+             "ar":[{"name":"周杰伦"}],"al":{"name":"叶惠美"},
+             "privilege":{"pl":320000}},
+            {"id":4,"name":"没版权","fee":0,"dt":200000,
+             "ar":[{"name":"丙"}],"al":{"name":""},
+             "privilege":{"pl":0}},
+            {"id":5,"name":"无privilege","fee":0,"dt":200000,
+             "ar":[{"name":"丁"}],"al":{"name":""}},
+            {"id":6,"fee":0,"dt":200000,"ar":[],"al":{},
+             "privilege":{"pl":128000}}]}}"#;
+        let songs = parse_netease(body).unwrap();
         assert_eq!(songs.len(), 2);
-        assert_eq!(songs[0].title, "发如雪");
-        assert_eq!(songs[0].dur_sec, 299);
-        assert_eq!(songs[0].path(), "kuwo:MUSIC_118990");
-        assert_eq!(songs[1].title, "A & B");
+        assert_eq!(songs[0].title, "100种生活");
+        assert_eq!(songs[0].artist, "卢广仲");
+        assert_eq!(songs[0].album, "100种生活");
+        // 287499 ms rounds to 287 s, not 288 and not 287.499.
+        assert_eq!(songs[0].dur_sec, 287);
+        assert_eq!(songs[0].path(), "netease:387516");
+        assert_eq!(songs[0].source.label(), "网易云");
+        // fee 8 (free, lower quality) is listed, artists joined.
+        assert_eq!(songs[1].title, "低音质免费");
+        assert_eq!(songs[1].artist, "甲 / 乙");
         assert_eq!(songs[1].dur_sec, 187);
     }
 
     #[test]
-    fn kugou_lists_only_free_songs() {
-        let body = r#"{"status":1,"data":{"info":[
-            {"songname":"晴天","singername":"周杰伦","album_name":"叶惠美",
-             "duration":269,"pay_type":3,"hash":"aaa"},
-            {"songname":"小苹果","singername":"儿歌点点","album_name":"",
-             "duration":186,"pay_type":0,"hash":"bbb"}]}}"#;
-        let songs = parse_kugou(body).unwrap();
-        assert_eq!(songs.len(), 1);
-        assert_eq!(songs[0].title, "小苹果");
-        assert_eq!(songs[0].path(), "kugou:bbb");
-        assert_eq!(songs[0].source.label(), "酷狗");
+    fn netease_all_paid_is_empty_not_an_error() {
+        let body = r#"{"code":200,"result":{"songs":[
+            {"id":3,"name":"VIP歌","fee":1,"dt":269000,
+             "ar":[{"name":"周杰伦"}],"al":{"name":"叶惠美"},
+             "privilege":{"pl":320000}}]}}"#;
+        assert!(parse_netease(body).unwrap().is_empty());
+        // A refused search, though, says its code out loud.
+        assert!(parse_netease(r#"{"code":-460,"result":{}}"#).is_err());
+        assert!(parse_netease(r#"{"code":200}"#).is_err());
     }
 
     #[test]
-    fn kugou_play_info_url_and_paid_refusal() {
-        let ok = r#"{"status":1,"url":"https://x/y.mp3","backup_url":["https://x/z.mp3"]}"#;
-        assert_eq!(parse_kugou_play(ok).unwrap(), "https://x/y.mp3");
-        let backup = r#"{"status":1,"url":"","backup_url":["https://x/z.mp3"]}"#;
-        assert_eq!(parse_kugou_play(backup).unwrap(), "https://x/z.mp3");
-        let paid = r#"{"status":0,"errcode":0}"#;
-        assert!(parse_kugou_play(paid).is_err());
+    fn netease_stream_url_needs_a_numeric_id() {
+        assert_eq!(
+            netease_stream_url("387516").unwrap(),
+            "https://music.163.com/song/media/outer/url?id=387516.mp3"
+        );
+        assert!(netease_stream_url("").is_err());
+        assert!(netease_stream_url("387516&x=1").is_err());
+        assert!(netease_stream_url("MUSIC_118990").is_err());
     }
 
     #[test]

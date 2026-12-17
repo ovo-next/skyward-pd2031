@@ -33,7 +33,7 @@ pub enum MusicFilter {
     Artist,
     /// The folders they were taken from.
     Folder,
-    /// Online music: search Kuwo (Kugou fallback) and stream.
+    /// Online music: search NetEase free songs and stream.
     Online,
 }
 
@@ -93,9 +93,9 @@ impl super::App {
     }
 
     /// The runtime rotated to a different online song than the
-    /// one tapped (the tapped one was a trial clip): the playing
+    /// one tapped (the tapped one's stream failed): the playing
     /// face must name the song actually playing, with its real
-    /// length, not the trial's.
+    /// length.
     pub fn music_now_playing(&mut self, song: MusicSong) {
         let at = match self
             .state

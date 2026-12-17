@@ -16,7 +16,7 @@ use crate::color::{mix, Rgba};
 use crate::editor::{self, EditAct, EditPart, Under};
 use crate::files;
 use crate::fmt::{self, Verb};
-use crate::font::Fonts;
+use crate::font::{Face, Fonts};
 use crate::geom::Rect;
 use crate::lang::{same, Lang, Text};
 use crate::rechome;
@@ -756,6 +756,74 @@ fn music_filters(c: &mut Canvas, t: &Theme, f: &Fonts, l: Lang, shown: MusicFilt
     hits
 }
 
+/// A song's name set in the room it is given: one line where it
+/// fits, two wrapped lines where it does not, and the type a
+/// step smaller (down to 70%) before anything is cut. Local
+/// songs carry their whole file name
+/// (`100种生活-卢广仲-387516-320.mp3`), which a single centred
+/// line clipped at both edges of the screen and a list row
+/// ended in an ellipsis; wrapped over two lines the whole
+/// name stands. Only a name that still needs a third line at
+/// 70% is cut, and then the second line carries the rest so
+/// the canvas's own ellipsis marks the cut.
+fn music_title_lines(
+    c: &Canvas,
+    face: &Face,
+    name: &str,
+    px: f32,
+    max_w: f32,
+) -> (Vec<String>, f32) {
+    let mut lines = Vec::new();
+    let mut size = px;
+    for part in [1.0, 0.9, 0.8, 0.7] {
+        size = px * part;
+        lines = widgets::wrap(c, face, name, size, max_w);
+        if lines.len() <= 2 {
+            return (lines, size);
+        }
+    }
+    let rest = lines.split_off(1).join(" ");
+    lines.push(rest);
+    (lines, size)
+}
+
+/// Draw a song's name (see [`music_title_lines`]) with its
+/// lines centred vertically on `cy`: left-aligned at `x`, or
+/// centred on `x` where `centered`. No line is drawn wider
+/// than `max_w`, so nothing runs off the page.
+#[allow(clippy::too_many_arguments)]
+fn draw_music_title(
+    c: &mut Canvas,
+    face: &Face,
+    name: &str,
+    x: f32,
+    cy: f32,
+    px: f32,
+    max_w: f32,
+    color: Rgba,
+    centered: bool,
+) {
+    let (lines, size) = music_title_lines(c, face, name, px, max_w);
+    let leading = size * 1.25;
+    let first = cy - leading * (lines.len().saturating_sub(1) as f32) / 2.0;
+    for (at, line) in lines.iter().enumerate() {
+        let left = if centered {
+            x - c.text_width(face, line, size).min(max_w) / 2.0
+        } else {
+            x
+        };
+        c.text_vc(
+            face,
+            line,
+            left,
+            first + leading * at as f32,
+            size,
+            color,
+            Some(max_w),
+        );
+    }
+}
+
 /// The player the desktop opens: the songs as a list, and the one being
 /// played with its cover, its name and the controls that play it. Neither
 /// face has anything behind it yet — there are no songs and nothing comes out
@@ -789,7 +857,7 @@ pub fn music(cx: &Ctx) -> Frame {
         MusicFace::List if cx.state.music_filter == MusicFilter::Online => {
             out.extend(music_filters(&mut c, t, f, l, cx.state.music_filter));
             // Search field under the shelves; Enter searches
-            // Kuwo/Kugou online music, a tap streams a result.
+            // NetEase free music, a tap streams a result.
             let field = widgets::search_field(
                 &mut c,
                 t,
@@ -861,14 +929,16 @@ pub fn music(cx: &Ctx) -> Frame {
                     m.dp(22.0),
                     t.pal.chevron,
                 );
-                c.text(
+                draw_music_title(
+                    &mut c,
                     &f.body,
                     &song.name,
                     m.margin + m.dp(52.0),
-                    y + row_h / 2.0 + m.dp(6.0),
+                    y + row_h / 2.0,
                     m.dp(16.0),
+                    m.w as f32 - m.margin * 2.0 - m.dp(116.0),
                     t.pal.text,
-                    Some(m.w as f32 - m.margin * 2.0 - m.dp(116.0)),
+                    false,
                 );
                 if song.dur_sec > 0 {
                     let dur = format!("{}:{:02}", song.dur_sec / 60, song.dur_sec % 60);
@@ -937,14 +1007,16 @@ pub fn music(cx: &Ctx) -> Frame {
                         m.dp(22.0),
                         if current { t.pal.text } else { t.pal.chevron },
                     );
-                    c.text(
+                    draw_music_title(
+                        &mut c,
                         &f.body,
                         &song.name,
                         m.margin + m.dp(52.0),
-                        y + row_h / 2.0 + m.dp(6.0),
+                        y + row_h / 2.0,
                         m.dp(16.0),
+                        m.w as f32 - m.margin * 2.0 - m.dp(64.0),
                         t.pal.text,
-                        Some(m.w as f32 - m.margin * 2.0 - m.dp(64.0)),
+                        false,
                     );
                     out.push(Hit {
                         rect: Rect::new(
@@ -1013,7 +1085,19 @@ fn music_play(c: &mut Canvas, t: &Theme, f: &Fonts, l: Lang, state: &State) -> V
     let said = current
         .map(|song| song.name.as_str())
         .unwrap_or_else(|| l.pick(texts::music::NOTHING_PLAYING));
-    c.text_center(&f.heading, said, mid, top + cover + m.dp(46.0), m.dp(20.0), t.pal.text);
+    // The whole name, wrapped over two lines inside the page
+    // margins where one line would run off both edges.
+    draw_music_title(
+        c,
+        &f.heading,
+        said,
+        mid,
+        top + cover + m.dp(46.0),
+        m.dp(20.0),
+        m.w as f32 - m.margin * 2.0,
+        t.pal.text,
+        true,
+    );
     if current.is_none() {
         let ask = l.pick(texts::music::PICK_ONE);
         c.text_center(&f.label, ask, mid, top + cover + m.dp(76.0), m.sub_px, t.pal.subtitle);
@@ -9954,6 +10038,53 @@ mod tests {
             of,
             checking,
         }
+    }
+
+    /// A local song's whole file name stands on the playing
+    /// face and in a list row: wrapped over at most two lines,
+    /// no line wider than its room, nothing cut. The name is
+    /// ovo's own, which one centred line clipped at both
+    /// edges of the screen.
+    #[test]
+    fn a_long_file_name_wraps_whole_instead_of_clipping() {
+        let t = Theme::light(1080, 2400, 2.624);
+        let m = &t.m;
+        let f = crate::font::bundled();
+        let c = Canvas::new(1080, 2400);
+        let name = "100种生活-卢广仲-387516-320.mp3";
+        // The playing face: heading type, page margins.
+        let play_w = m.w as f32 - m.margin * 2.0;
+        let (lines, size) = music_title_lines(&c, &f.heading, name, m.dp(20.0), play_w);
+        assert!(lines.len() <= 2, "playing face lines: {lines:?}");
+        assert_eq!(lines.concat(), name, "the whole name stands");
+        for line in &lines {
+            assert!(
+                c.text_width(&f.heading, line, size) <= play_w + 0.5,
+                "{line:?} wider than the page"
+            );
+        }
+        // A list row: body type, the row's narrower room.
+        let row_w = m.w as f32 - m.margin * 2.0 - m.dp(64.0);
+        let (lines, size) = music_title_lines(&c, &f.body, name, m.dp(16.0), row_w);
+        assert!(lines.len() <= 2, "row lines: {lines:?}");
+        assert_eq!(lines.concat(), name, "the whole name stands in the row");
+        for line in &lines {
+            assert!(
+                c.text_width(&f.body, line, size) <= row_w + 0.5,
+                "{line:?} wider than the row"
+            );
+        }
+        // A short name is one line at full size, untouched.
+        let (lines, size) = music_title_lines(&c, &f.body, "晴天", m.dp(16.0), row_w);
+        assert_eq!(lines, ["晴天"]);
+        assert_eq!(size, m.dp(16.0));
+        // A name far past two lines shrinks first and still
+        // stands in two, its first line inside the room.
+        let long = "这是一首名字特别特别长的歌".repeat(6);
+        let (lines, size) = music_title_lines(&c, &f.body, &long, m.dp(16.0), row_w);
+        assert_eq!(lines.len(), 2);
+        assert!(size < m.dp(16.0), "shrunk before cutting: {size}");
+        assert!(c.text_width(&f.body, &lines[0], size) <= row_w + 0.5);
     }
 
     /// The hand carries Xiaomi's blue only while the watch runs; standing
