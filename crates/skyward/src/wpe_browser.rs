@@ -695,15 +695,15 @@ pub fn start_page_html(desktop: bool) -> String {
         "<!DOCTYPE html><html lang=zh-CN><head><meta charset=utf-8>\
 <meta name=viewport content=\"width=device-width,initial-scale=1\">\
 <title>Skyward 浏览器</title><style>\
-body{{font-family:sans-serif;margin:0;padding:64px 32px;background:#f3f3f3;color:#111}}\
-h1{{font-size:46px;margin:28px 0 36px}}\
-form{{display:flex;gap:16px}}\
-input{{flex:1;font-size:27px;padding:22px 28px;border:0;border-radius:999px;background:#fff;outline:none}}\
-button{{font-size:27px;padding:22px 34px;border:0;border-radius:999px;background:#4a80f7;color:#fff}}\
-.grid{{display:grid;grid-template-columns:1fr 1fr;gap:20px;margin-top:44px}}\
-.tile{{display:block;padding:46px 20px;background:#fff;border-radius:28px;color:#111;\
-text-decoration:none;font-size:29px;text-align:center}}\
-p{{color:#888;font-size:21px;margin-top:44px;line-height:1.6}}\
+*{{box-sizing:border-box}}\
+body{{font-family:sans-serif;margin:0;padding:6vw 4vw;background:#f3f3f3;color:#111;overflow-x:hidden}}\
+h1{{font-size:7vw;margin:2vw 0 5vw;white-space:nowrap}}\
+form{{display:flex;gap:3vw}}\
+input{{flex:1;min-width:0;font-size:4.2vw;padding:3.5vw 5vw;border:0;border-radius:999px;background:#fff;outline:none}}\
+button{{flex:none;font-size:4.2vw;padding:3.5vw 6vw;border:0;border-radius:999px;background:#4a80f7;color:#fff;white-space:nowrap}}\
+.grid{{display:grid;grid-template-columns:1fr 1fr;gap:3vw;margin-top:6vw}}\
+.tile{{display:block;padding:6vw 2vw;background:#fff;border-radius:4vw;color:#111;text-decoration:none;font-size:4.6vw;text-align:center;white-space:nowrap;overflow:hidden}}\
+p{{color:#888;font-size:3.4vw;margin-top:6vw;line-height:1.6}}\
 </style></head><body><h1>Skyward 浏览器</h1>\
 <form action=\"{search_action}\" method=get>\
 <input name=wd type=search placeholder=\"搜索或输入网址\" autocomplete=off>\

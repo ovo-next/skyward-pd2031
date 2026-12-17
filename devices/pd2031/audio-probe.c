@@ -2181,7 +2181,7 @@ static void apply_mixer_paths(struct mixer *mx) {
         if (!dir) continue;
         struct dirent *e;
         while ((e = ap_readdir(dir)) != NULL) {
-            if (!strcasestr(e->d_name, "mixer_paths") ||
+            if ((!strcasestr(e->d_name, "mixer_paths") && !strcasestr(e->d_name, "audio_device")) ||
                 !strcasestr(e->d_name, ".xml"))
                 continue;
             char path[1024];
@@ -2214,7 +2214,7 @@ static void mixer_dump_and_route(void) {
     g_mixer_ctls = (int)n;
     logf_("mixer card%d ctls=%u", card, n);
     int route = !env_off("WPE_AUDIO_PROBE_ROUTE");
-    for (unsigned i = 0; i < n && i < 400; i++) {
+    for (unsigned i = 0; i < n; i++) {
         struct mixer_ctl *ctl = mixer_get_ctl(mx, i);
         if (!ctl) continue;
         const char *name = mixer_ctl_get_name(ctl);
@@ -2240,6 +2240,9 @@ static void mixer_dump_and_route(void) {
         int speakerish = (name_has(name, "speaker") ||
                           name_has(name, "amp") ||
                           name_has(name, "tfa") ||
+                          name_has(name, "adda_dl_gain") ||
+                          name_has(name, "pga") ||
+                          name_has(name, "lineout") ||
                           name_has(name, "dl1") ||
                           name_has(name, "rt5509")) &&
                          !name_has(name, "headset") &&
@@ -2248,7 +2251,9 @@ static void mixer_dump_and_route(void) {
                          !name_has(name, "headphone");
         if (!speakerish) continue;
         if (type == MIXER_CTL_TYPE_INT &&
-            (name_has(name, "speaker") || name_has(name, "dl1")) &&
+            (name_has(name, "speaker") || name_has(name, "dl1") ||
+             name_has(name, "adda") || name_has(name, "pga") ||
+             name_has(name, "lineout")) &&
             (name_has(name, "volume") || name_has(name, "gain"))) {
             int lo = mixer_ctl_get_range_min(ctl);
             int hi = mixer_ctl_get_range_max(ctl);
@@ -2365,13 +2370,12 @@ static long mmap_out_write(struct mmap_out *o, const short *buf,
             return done ? (long)done : -1;
         }
         if (avail == 0) {
-            if (!o->started) {
-                if (pcm_start(o->pcm) < 0)
-                    logf_("pcm_start err='%s'", pcm_get_error(o->pcm));
-                o->started = 1;
-            }
-            if (pcm_wait(o->pcm, 200) < 0 && ++stalls > 25) {
-                /* XRUN (e.g. after SIGSTOP pause): re-prepare. */
+            /* start_threshold auto-starts on commit; manual
+             * pcm_start then EBADFD (media31 log), and prepare
+             * on mere wait timeout kills the stream. Only
+             * re-prepare after a long true stall (XRUN/pause). */
+            o->started = 1;
+            if (pcm_wait(o->pcm, 200) < 0 && ++stalls > 50) {
                 logf_("pcm_wait stall, pcm_prepare err='%s'",
                       pcm_get_error(o->pcm));
                 pcm_prepare(o->pcm);
@@ -2407,11 +2411,8 @@ static long mmap_out_write(struct mmap_out *o, const short *buf,
         }
         done += (unsigned)committed;
         o->frames_written += (unsigned)committed;
-        if (!o->started && o->frames_written >= 1024) {
-            if (pcm_start(o->pcm) < 0)
-                logf_("pcm_start err='%s'", pcm_get_error(o->pcm));
-            o->started = 1;
-        }
+        if (!o->started && o->frames_written >= 1024)
+            o->started = 1; /* auto-started by start_threshold */
     }
     return (long)done;
 }
