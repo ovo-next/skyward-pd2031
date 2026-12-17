@@ -51,6 +51,73 @@ use std::sync::Mutex;
 /// expects. It survives a reboot and a recovery reflash.
 pub const ROOT: &str = "/data/wpe";
 
+/// Where the bundle lives while /data cannot be decrypted or
+/// written: the ramdisk's /tmp. The browser then works without
+/// decryption; the bundle, its cache and profile last only
+/// until reboot and download again next time. Browser choices
+/// (zoom/pinch/desktop) still persist — they live in the
+/// settings file on /metadata, not in the bundle.
+pub const TMP_ROOT: &str = "/tmp/skyward-wpe/wpe";
+#[cfg(target_os = "android")]
+const TMP_STAGE: &str = "/tmp/skyward-wpe/download";
+#[cfg(target_os = "android")]
+const TMP_EXTRACT: &str = "/tmp/skyward-wpe/extract.tmp";
+#[cfg(target_os = "android")]
+const TMP_OLD: &str = "/tmp/skyward-wpe/old.tmp";
+
+/// RAM kept back beyond the bundle peak in temporary mode, for
+/// the engine, the UI and the kernel: filling memory to the
+/// brim to hold a browser would kill the browser.
+#[cfg(target_os = "android")]
+const TMP_RAM_RESERVE: u64 = 384 * 1024 * 1024;
+
+/// The paths one bundle work runs on: /data's, or the ramdisk
+/// temporary set where /data is not usable.
+#[cfg(target_os = "android")]
+struct Paths {
+    root: PathBuf,
+    stage_root: PathBuf,
+    extract_tmp: PathBuf,
+    old_tmp: PathBuf,
+    temporary: bool,
+}
+
+#[cfg(target_os = "android")]
+impl Paths {
+    fn data() -> Paths {
+        Paths { root: ROOT.into(), stage_root: STAGE.into(), extract_tmp: EXTRACT_TMP.into(), old_tmp: OLD_TMP.into(), temporary: false }
+    }
+    fn temporary() -> Paths {
+        Paths { root: TMP_ROOT.into(), stage_root: TMP_STAGE.into(), extract_tmp: TMP_EXTRACT.into(), old_tmp: TMP_OLD.into(), temporary: true }
+    }
+}
+
+/// Whether /data is mounted and writable right now.
+#[cfg(target_os = "android")]
+pub fn data_writable() -> bool {
+    data_ready().is_ok()
+}
+
+/// Host builds have no /data to ask about.
+#[cfg(not(target_os = "android"))]
+pub fn data_writable() -> bool {
+    true
+}
+
+/// Take the temporary bundle away, freeing its RAM: called
+/// once a verified /data bundle stands, so memory is not held
+/// by a copy nothing will launch again.
+pub fn cleanup_temporary() {
+    let _ = fs::remove_dir_all("/tmp/skyward-wpe");
+}
+
+/// MemAvailable from /proc/meminfo, in bytes.
+fn mem_available(meminfo: &str) -> Option<u64> {
+    let line = meminfo.lines().find(|l| l.starts_with("MemAvailable:"))?;
+    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kib * 1024)
+}
+
 /// Where the chunks and the assembled archive wait while they are
 /// downloaded and checked: beside the bundle, not inside it, so
 /// replacing the bundle never takes the download with it, and a
@@ -749,13 +816,13 @@ pub struct AttemptSummary {
 pub enum End {
     /// The bundle stands verified — already, or just
     /// downloaded and unpacked — and the browser may launch.
-    Ready,
+    Ready(PathBuf),
     /// No network to download from: the network gave no DNS
     /// server, so WiFi is not joined.
     NoNetwork,
     /// The data partition has too little room: `needed` bytes
     /// more are wanted, `free` are there.
-    NoSpace { needed: u64, free: u64 },
+    NoSpace { needed: u64, free: u64, temporary: bool },
     /// The data partition is not there to write to: not
     /// decrypted yet, not mounted, or not writable. The string
     /// is why.
@@ -2729,6 +2796,18 @@ fn parallel_chunks(missing: &[usize], workers: usize, stop: &AtomicBool, work: &
 /// thread.
 #[cfg(target_os = "android")]
 fn run_all(servers: &Servers, stop: &AtomicBool, tell: &Teller<Event>) -> End {
+    let end = run_all_body(servers, stop, tell);
+    // A failed or cancelled temporary download must not hold
+    // its RAM: staging and half-unpacked trees go; a verified
+    // temporary bundle stays for the next tap.
+    if !matches!(end, End::Ready(_)) && !verified(Path::new(TMP_ROOT), &MANIFEST) {
+        cleanup_temporary();
+    }
+    end
+}
+
+#[cfg(target_os = "android")]
+fn run_all_body(servers: &Servers, stop: &AtomicBool, tell: &Teller<Event>) -> End {
     match run_all_inner(servers, stop, tell) {
         Ok(end) => end,
         Err(e) => {
@@ -2748,11 +2827,20 @@ fn run_all_inner(servers: &Servers, stop: &AtomicBool, tell: &Teller<Event>) -> 
     if let Err(why) = validate(manifest) {
         return Ok(End::Failed(format!("the WPE bundle manifest is not ready: {why}")));
     }
-    if let Err(why) = data_ready() {
-        return Ok(End::DataNotReady(why));
-    }
-    let root = Path::new(ROOT);
-    let stage_root = Path::new(STAGE);
+    // /data where it can be written; the ramdisk temporary
+    // folder where it cannot (not decrypted yet), so the
+    // browser works either way. A verified /data bundle is
+    // launched by the UI before the worker starts; a verified
+    // temporary one launches here without another download.
+    let paths = match data_ready() {
+        Ok(()) => Paths::data(),
+        Err(why) => {
+            note(&format!("the WPE bundle goes to the temporary folder: {why}"));
+            Paths::temporary()
+        }
+    };
+    let root = paths.root.as_path();
+    let stage_root = paths.stage_root.as_path();
     let stage_buf = stage_dir(stage_root, manifest);
     let stage = stage_buf.as_path();
     let progress = |phase: Phase, index: usize, done: u64, total: u64| {
@@ -2772,7 +2860,7 @@ fn run_all_inner(servers: &Servers, stop: &AtomicBool, tell: &Teller<Event>) -> 
     // bundle verified between the tap and here.)
     if verified(root, manifest) {
         note("the WPE bundle is already verified; the browser may launch");
-        return Ok(End::Ready);
+        return Ok(End::Ready(paths.root.clone()));
     }
 
     // What is already down: the assembled archive where it
@@ -2829,10 +2917,22 @@ fn run_all_inner(servers: &Servers, stop: &AtomicBool, tell: &Teller<Event>) -> 
     // 200 MB with the archive beside it, and a phone nearly
     // full must be told so now, not at 90% unpacked.
     let needed = needed_space(manifest, have_chunks, archive_ready);
-    let free = skyward_block::mount::space(Path::new("/data")).map(|space| space.available).unwrap_or(0);
+    let free = if paths.temporary {
+        // Ramdisk room is RAM: statvfs where it reports any
+        // (tmpfs), bounded by MemAvailable either way (ramfs
+        // reports nothing), less the reserve the running
+        // browser and UI need.
+        let _ = fs::create_dir_all(stage_root);
+        let stat = skyward_block::mount::space(Path::new("/tmp")).map(|space| space.available).unwrap_or(0);
+        let mem = fs::read_to_string("/proc/meminfo").ok().and_then(|text| mem_available(&text)).unwrap_or(0);
+        let room = if stat > 0 { stat.min(mem) } else { mem };
+        room.saturating_sub(TMP_RAM_RESERVE)
+    } else {
+        skyward_block::mount::space(Path::new("/data")).map(|space| space.available).unwrap_or(0)
+    };
     if free < needed {
-        note(&format!("the WPE bundle needs {needed} bytes more and /data has {free} free"));
-        return Ok(End::NoSpace { needed, free });
+        note(&format!("the WPE bundle needs {needed} bytes more and {} has {free} free", if paths.temporary { "the temporary folder (RAM)" } else { "/data" }));
+        return Ok(End::NoSpace { needed, free, temporary: paths.temporary });
     }
 
     if !missing.is_empty() {
@@ -2872,7 +2972,7 @@ fn run_all_inner(servers: &Servers, stop: &AtomicBool, tell: &Teller<Event>) -> 
         return Ok(End::Cancelled);
     }
 
-    let extract_tmp = Path::new(EXTRACT_TMP);
+    let extract_tmp = paths.extract_tmp.as_path();
     let _ = fs::remove_dir_all(extract_tmp);
     fs::create_dir_all(extract_tmp).with_context(|| format!("make {}", extract_tmp.display()))?;
     let telling = tell.clone();
@@ -2894,15 +2994,15 @@ fn run_all_inner(servers: &Servers, stop: &AtomicBool, tell: &Teller<Event>) -> 
         let _ = fs::remove_dir_all(extract_tmp);
         return Ok(End::Cancelled);
     }
-    install_bundle(&extract_tmp.join("wpe"), root, Path::new(OLD_TMP), manifest).context("the WPE bundle could not be put in place")?;
+    install_bundle(&extract_tmp.join("wpe"), root, &paths.old_tmp, manifest).context("the WPE bundle could not be put in place")?;
     let _ = fs::remove_dir_all(extract_tmp);
     // The bundle stands verified; the archive that made it is
     // room taken, and goes with its staging folder, and the
     // staging root with it where nothing else stands there.
     let _ = fs::remove_dir_all(stage);
     let _ = fs::remove_dir(stage_root);
-    note("the WPE bundle is unpacked and verified at /data/wpe");
-    Ok(End::Ready)
+    note(&format!("the WPE bundle is unpacked and verified at {}{}", root.display(), if paths.temporary { " (temporary: gone at reboot)" } else { "" }));
+    Ok(End::Ready(paths.root.clone()))
 }
 
 /// Download the missing chunks, several at once, each checked
@@ -3140,6 +3240,12 @@ fn download_chunks(servers: &Servers, manifest: &Manifest, stage: &Path, missing
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mem_available_reads_kib() {
+        assert_eq!(super::mem_available("MemTotal: 8000000 kB\nMemAvailable: 4000000 kB\n"), Some(4_000_000 * 1024));
+        assert_eq!(super::mem_available("MemTotal: 1 kB\n"), None);
+    }
+
     use super::*;
 
     fn sha(byte: u8) -> &'static str {

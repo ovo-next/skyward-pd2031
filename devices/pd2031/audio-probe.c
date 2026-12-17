@@ -2252,7 +2252,7 @@ static void mixer_dump_and_route(void) {
             (name_has(name, "volume") || name_has(name, "gain"))) {
             int lo = mixer_ctl_get_range_min(ctl);
             int hi = mixer_ctl_get_range_max(ctl);
-            int target = lo + (hi - lo) * 3 / 4;
+            int target = hi;
             if (v0 < target) {
                 int rc = 0;
                 for (unsigned vi = 0; vi < nv; vi++) {
@@ -2263,6 +2263,10 @@ static void mixer_dump_and_route(void) {
                       name, v0, target, lo, hi, rc);
                 if (rc == 0) g_route_set++;
             }
+        } else if (type == MIXER_CTL_TYPE_BOOL && name_has(name, "mute") && v0 != 0) {
+            int rc = mixer_ctl_set_value(ctl, 0, 0);
+            logf_("route unmute bool '%s' 1->0 rc=%d", name, rc);
+            if (rc == 0) g_route_set++;
         } else if (type == MIXER_CTL_TYPE_BOOL && v0 == 0) {
             int rc = mixer_ctl_set_value(ctl, 0, 1);
             logf_("route set bool '%s' 0->1 rc=%d now=%d", name, rc,
@@ -2290,6 +2294,18 @@ static void mixer_dump_and_route(void) {
 }
 
 
+/* Re-apply the speaker route after PCM open: DAPM can drop
+ * route controls when the stream starts, and the HAL applies
+ * its route after opening, not before. Quiet: paths only. */
+static void route_reapply(void) {
+    int card = g_pcm_card >= 0 ? g_pcm_card : 0;
+    struct mixer *mx = mixer_open((unsigned)card);
+    if (!mx) { logf_("route_reapply mixer_open(%d) FAILED", card); return; }
+    apply_mixer_paths(mx);
+    mixer_close(mx);
+    logf_("route_reapply done paths=%d", g_paths_applied);
+}
+
 /* ---- mmap PCM output (media31): the only sample path ------------
  * pcm_writei copies in-kernel and panics on PD2031 (see header).
  * Here user space stores into the mmap ring itself: one aligned
@@ -2313,6 +2329,9 @@ static int mmap_out_open(struct mmap_out *o, int card, unsigned dev,
     cfg.period_size = 1024;
     cfg.period_count = 4;
     cfg.format = PCM_FORMAT_S16_LE;
+    cfg.start_threshold = 1024;
+    cfg.stop_threshold = 4096;
+    cfg.avail_min = 1024;
     memset(o, 0, sizeof(*o));
     o->channels = channels; o->rate = rate;
     o->pcm = pcm_open((unsigned)card, dev, PCM_OUT | PCM_MMAP, &cfg);
@@ -2439,12 +2458,13 @@ static void pcm_child(void) {
     int ndevs = playback_devs(card, devs, 16);
     logf_("pcm trying %d playback devs on card%d, first=%u sine=%d",
           ndevs, card, devs[0], sine);
-    for (int di = 0; di < ndevs; di++) { unsigned dev = devs[di];
+    for (int di = 0; di < ndevs && di < 6; di++) { unsigned dev = devs[di];
         for (unsigned c = 0; c < sizeof(cfgs) / sizeof(cfgs[0]); c++) {
             struct mmap_out out;
             if (mmap_out_open(&out, card, dev, cfgs[c].rate,
                               cfgs[c].ch) < 0)
                 continue;
+            route_reapply();
             /* wrc: 0 = sine frames really written, -2 = sine off
              * (no frames, verdict must not claim viable), -1 fail. */
             int wrc = -2;
@@ -2456,8 +2476,8 @@ static void pcm_child(void) {
                     double env = i < 480 ? i / 480.0
                                  : (frames - i < 480
                                         ? (frames - i) / 480.0 : 1.0);
-                    short v = (short)(12000 * env *
-                                      sin(2 * M_PI * 440 * t));
+                    short v = (short)(24000 * env *
+                                      sin(2 * M_PI * (440 + dev * 110) * t));
                     for (unsigned ch = 0; ch < cfgs[c].ch; ch++)
                         sine_buf[i * cfgs[c].ch + ch] = v;
                 }
@@ -2479,7 +2499,9 @@ static void pcm_child(void) {
                 close(tfd);
             }
             mmap_out_close(&out, sine && wrc == 0);
-            return;
+            if (!sine) return;
+            break; /* next dev: sweep every playback dev so the
+                    * audible one is heard (pitch rises per dev) */
         }
     }
     logf_("pcm: NO dev/config combination opened ready (mmap) on "
@@ -2831,6 +2853,7 @@ static int play_file(const char *path) {
     for (int i = 0; i < ndevs && !opened; i++)
         opened = mmap_out_open(&out, card, devs[i], 48000, 2) == 0;
     if (!opened) { logf_("play: no mmap PCM dev opened"); return 3; }
+    route_reapply();
 
     /* Streaming linear resample to 48k stereo with phase carry. */
     static short in_buf[8192 * 2];
@@ -2966,7 +2989,7 @@ int main(int argc, char **argv) {
         }
         mixer_dump_and_route();
         unlink(result_path_buf("audio-probe-pcm.txt"));
-        fork_timeout("pcm", pcm_child, 5000);
+        fork_timeout("pcm", pcm_child, 12000);
         int tfd = open(result_path_buf("audio-probe-pcm.txt"), O_RDONLY);
         if (tfd >= 0) {
             char tb[64] = {0};

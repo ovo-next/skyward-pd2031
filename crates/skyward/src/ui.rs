@@ -1863,6 +1863,7 @@ struct WpeWork {
     total_chunks: usize,
     done: u64,
     total: u64,
+    temporary: bool,
 }
 
 
@@ -2085,6 +2086,12 @@ struct Pages<'a> {
     /// pages' own overlays (power menu, lock, sheet) draw over
     /// it and take its touches while they stand.
     browser: Option<crate::wpe_browser_ui::Browser>,
+    /// Where the standing browser's bundle lives (/data or the
+    /// temporary folder), for relaunch on prefs change.
+    browser_root: std::path::PathBuf,
+    /// Temporary-download confirmations given so far (0, 1 or 2):
+    /// downloading into RAM needs two explicit confirmations.
+    browser_temp_confirms: u8,
     /// An overlay stood over the browser at the last show, so
     /// its coming and going redraw the right one of the two.
     browser_overlay: bool,
@@ -2504,6 +2511,8 @@ impl<'a> Pages<'a> {
             downloader: None,
             wpe: None,
             browser: None,
+            browser_root: std::path::PathBuf::from(crate::wpe_test::ROOT),
+            browser_temp_confirms: 0,
             browser_overlay: false,
             browser_toast: false,
             skyward_checker: None,
@@ -4476,9 +4485,26 @@ impl Pages<'_> {
         // launcher and helper runnable, is the whole check:
         // a verified bundle is never downloaded again.
         if crate::wpe_test::verified(Path::new(crate::wpe_test::ROOT), &crate::wpe_test::MANIFEST) {
-            self.launch_browser(now, None);
+            crate::wpe_test::cleanup_temporary();
+            self.browser_temp_confirms = 0;
+            self.launch_browser(now, None, Path::new(crate::wpe_test::ROOT).to_path_buf());
             return Ok(());
         }
+        let data_ok = crate::wpe_test::data_writable();
+        if !data_ok && crate::wpe_test::verified(Path::new(crate::wpe_test::TMP_ROOT), &crate::wpe_test::MANIFEST) {
+            self.browser_temp_confirms = 0;
+            self.launch_browser(now, None, Path::new(crate::wpe_test::TMP_ROOT).to_path_buf());
+            return Ok(());
+        }
+        // Downloading into the temporary folder (RAM, gone at
+        // reboot, ~51 MB down and ~200 MB unpacked) needs two
+        // explicit confirmations before a byte comes down.
+        if !data_ok && self.browser_temp_confirms < 2 {
+            self.show_temp_confirm(now);
+            return Ok(());
+        }
+        let temporary = !data_ok;
+        self.browser_temp_confirms = 0;
         let worker = match crate::wpe_test::Worker::start(&self.servers) {
             Ok(worker) => worker,
             Err(e) => {
@@ -4502,6 +4528,7 @@ impl Pages<'_> {
             total_chunks: crate::wpe_test::MANIFEST.chunks.len(),
             done: 0,
             total: 0,
+            temporary,
         });
         let title: Text = tri("WPE 浏览器", "WPE 瀏覽器", "WPE browser");
         let rows: Vec<Vec<(Text, Action)>> =
@@ -4511,11 +4538,47 @@ impl Pages<'_> {
         Ok(())
     }
 
+    /// One of the two confirmations before the bundle downloads
+    /// into the temporary folder: the first says what temporary
+    /// means, the second asks again plainly. Cancel at either
+    /// step downloads nothing.
+    fn show_temp_confirm(&mut self, now: u64) {
+        use skyward_ui::app::Action;
+        use skyward_ui::lang::{Text, tri};
+        let lang = self.app.state.lang;
+        let (title, body, yes): (Text, String, Text) = if self.browser_temp_confirms == 0 {
+            (
+                tri("下载到临时文件夹？", "下載到臨時資料夾？", "Download to the temporary folder?"),
+                lang.pick(tri(
+                    "/data 还不能解密，浏览器包可以下载到临时文件夹（内存）里使用。\n约下载 51 MB、解压后约 200 MB 占内存，重启后消失、需重新下载；浏览器设置仍会保存。\n要继续吗？",
+                    "/data 還不能解密，瀏覽器包可以下載到臨時資料夾（記憶體）裡使用。\n約下載 51 MB、解壓後約 200 MB 佔記憶體，重新啟動後消失、需重新下載；瀏覽器設定仍會儲存。\n要繼續嗎？",
+                    "/data cannot be decrypted yet, so the browser bundle can download into the temporary folder (RAM).\nAbout 51 MB down and 200 MB unpacked in memory, gone at reboot; browser settings still persist.\nContinue?",
+                )).to_string(),
+                tri("继续", "繼續", "Continue"),
+            )
+        } else {
+            (
+                tri("再次确认", "再次確認", "Confirm again"),
+                lang.pick(tri(
+                    "确认把浏览器包下载到临时文件夹？\n这会占用约 200 MB 内存，重启后消失。",
+                    "確認把瀏覽器包下載到臨時資料夾？\n這會佔用約 200 MB 記憶體，重新啟動後消失。",
+                    "Really download the browser bundle into the temporary folder?\nIt takes about 200 MB of RAM and is gone at reboot.",
+                )).to_string(),
+                tri("确认下载", "確認下載", "Download"),
+            )
+        };
+        let rows = vec![vec![
+            (yes, Action::BrowserTempConfirm),
+            (tri("取消", "取消", "Cancel"), Action::BrowserCancel),
+        ]];
+        self.app.show_browser_prompt(title, body, rows, now);
+    }
+
     /// Launch the browser session on the verified bundle and
     /// put it over the pages. A launch that fails — the vendor
     /// graphics library gone, a FIFO that will not make — is
     /// said in the prompt with a retry, never faked.
-    fn launch_browser(&mut self, now: u64, start_url: Option<&str>) {
+    fn launch_browser(&mut self, now: u64, start_url: Option<&str>, root: std::path::PathBuf) {
         use skyward_ui::app::Action;
         use skyward_ui::lang::{Text, tri};
         self.app.close_browser_prompt(now);
@@ -4527,8 +4590,9 @@ impl Pages<'_> {
             pinch: self.app.state.browser_pinch,
             desktop: self.app.state.browser_desktop,
         };
+        self.browser_root = root.clone();
         match crate::wpe_browser_ui::Browser::launch(
-            Path::new(crate::wpe_test::ROOT),
+            &root,
             w,
             h,
             px_per_dp,
@@ -4550,9 +4614,9 @@ impl Pages<'_> {
                     "The browser did not start",
                 );
                 let body = self.app.state.lang.among(
-                    format!("WPE 浏览器没能启动：\n{e:#}\n日志：/data/wpe/run.log"),
-                    format!("WPE 瀏覽器沒能啟動：\n{e:#}\n日誌：/data/wpe/run.log"),
-                    format!("The WPE browser could not start:\n{e:#}\nLog: /data/wpe/run.log"),
+                    format!("WPE 浏览器没能启动：\n{e:#}\n日志：{}/run.log", root.display()),
+                    format!("WPE 瀏覽器沒能啟動：\n{e:#}\n日誌：{}/run.log", root.display()),
+                    format!("The WPE browser could not start:\n{e:#}\nLog: {}/run.log", root.display()),
                 );
                 let rows = vec![vec![
                     (tri("重试", "重試", "Retry"), Action::BrowserRetry),
@@ -4586,7 +4650,8 @@ impl Pages<'_> {
             self.browser_overlay = false;
             self.browser_toast = false;
             let _ = skyward_sys::kmsg("the WPE browser relaunches for new zoom/desktop choices");
-            self.launch_browser(now, Some(&url));
+            let root = self.browser_root.clone();
+            self.launch_browser(now, Some(&url), root);
             return;
         }
         let Some(browser) = &mut self.browser else {
@@ -4633,7 +4698,7 @@ impl Pages<'_> {
             // the chunks standing verified whole, not a chunk
             // under way.
             Phase::Downloading => lang.among(
-                format!("正在通过 WiFi 下载 WPE 浏览器包（已完成分块 {}/{}）\n已下载 {} / {} 字节（{}%）", w.index, w.total_chunks, w.done, w.total, pct),
+                format!("正在通过 WiFi 下载 WPE 浏览器包{}（已完成分块 {}/{}）\n已下载 {} / {} 字节（{}%）", if w.temporary { "到临时文件夹（重启后需重新下载）" } else { "" }, w.index, w.total_chunks, w.done, w.total, pct),
                 format!("正在透過 WiFi 下載 WPE 瀏覽器包（已完成分塊 {}/{}）\n已下載 {} / {} 位元組（{}%）", w.index, w.total_chunks, w.done, w.total, pct),
                 format!("Downloading the WPE browser bundle over WiFi ({} of {} chunks done)\n{} / {} bytes ({}%)", w.index, w.total_chunks, w.done, w.total, pct),
             ),
@@ -4643,7 +4708,7 @@ impl Pages<'_> {
                 format!("Assembling and checking the bundle…\n{} / {} bytes ({}%)", w.done, w.total, pct),
             ),
             Phase::Extracting => lang.among(
-                format!("正在解压到 /data/wpe…\n{} / {} 字节（{}%）", w.done, w.total, pct),
+                format!("正在解压到{}…\n{} / {} 字节（{}%）", if w.temporary { "临时文件夹" } else { "/data/wpe" }, w.done, w.total, pct),
                 format!("正在解壓到 /data/wpe…\n{} / {} 位元組（{}%）", w.done, w.total, pct),
                 format!("Unpacking to /data/wpe…\n{} / {} bytes ({}%)", w.done, w.total, pct),
             ),
@@ -4700,7 +4765,7 @@ impl Pages<'_> {
             ]]
         };
         match end {
-            End::Ready => self.launch_browser(now, None),
+            End::Ready(root) => self.launch_browser(now, None, root),
             End::Cancelled => {}
             End::NoNetwork => {
                 let title: Text = tri("没有网络", "沒有網路", "No network");
@@ -4717,12 +4782,12 @@ impl Pages<'_> {
                 let rows = retry_rows(tri("重试", "重試", "Retry"));
                 self.app.show_browser_prompt(title, body, rows, now);
             }
-            End::NoSpace { needed, free } => {
+            End::NoSpace { needed, free, temporary } => {
                 let title: Text = tri("空间不足", "空間不足", "Not enough room");
                 let needed_mb = needed / 1_000_000;
                 let free_mb = free / 1_000_000;
                 let body = self.app.state.lang.among(
-                    format!("/data 空间不足：还需要约 {needed_mb} MB，只剩约 {free_mb} MB。\nWPE 浏览器包解压后约 179 MB，下载峰值超过 200 MB，请先清理空间再重试。"),
+                    if temporary { format!("临时文件夹（内存）空间不足：还需要约 {needed_mb} MB，只剩约 {free_mb} MB。\n请先解密 /data，或重启释放内存后重试。") } else { format!("/data 空间不足：还需要约 {needed_mb} MB，只剩约 {free_mb} MB。\nWPE 浏览器包解压后约 179 MB，下载峰值超过 200 MB，请先清理空间再重试。") },
                     format!("/data 空間不足：還需要約 {needed_mb} MB，只剩約 {free_mb} MB。\nWPE 瀏覽器包解壓後約 179 MB，下載峰值超過 200 MB，請先清理空間再重試。"),
                     format!("/data has too little room: about {needed_mb} MB more are needed and about {free_mb} MB are free.\nThe WPE bundle unpacks to about 179 MB and peaks past 200 MB while downloading; free some room and try again."),
                 );
@@ -4763,6 +4828,7 @@ impl Pages<'_> {
     /// that. It goes once it tells its end, in `wpe_told`. With
     /// no work under way this only puts the prompt away.
     fn cancel_browser_work(&mut self, now: u64) {
+        self.browser_temp_confirms = 0;
         if let Some(w) = self.wpe.as_mut() {
             w.worker.stop();
             w.cancelling = true;
@@ -4824,6 +4890,7 @@ impl Pages<'_> {
             Effect::Browser => self.start_browser(now)?,
             Effect::BrowserCancel => self.cancel_browser_work(now),
             Effect::BrowserRetry => self.retry_browser(now)?,
+            Effect::BrowserTempConfirm => { self.browser_temp_confirms = self.browser_temp_confirms.saturating_add(1); self.start_browser(now)?; }
             Effect::FactoryReset { keep, systems } => self.reset(keep, systems, now)?,
             Effect::Wipe(chosen) => self.wipe(chosen, now)?,
             Effect::MeasureWipe => self.measure_wipe()?,

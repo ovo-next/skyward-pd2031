@@ -384,6 +384,9 @@ pub enum Action {
     BrowserCancel,
     /// Try the browser again, after it failed or finished.
     BrowserRetry,
+    /// Confirm downloading the browser bundle into the temporary
+    /// folder (asked twice where /data cannot be decrypted).
+    BrowserTempConfirm,
     /// Leave the decrypt page for the page it was opened from; the page
     /// the recovery started on, for the home page without keeping it
     /// behind.
@@ -785,6 +788,9 @@ pub enum Effect {
     BrowserCancel,
     /// Try the browser again, after it failed or finished.
     BrowserRetry,
+    /// One of the two confirmations for a temporary-folder
+    /// browser download.
+    BrowserTempConfirm,
     /// Stop the system where it stands, with this exit code, because
     /// something was asked of it that it cannot do.
     ///

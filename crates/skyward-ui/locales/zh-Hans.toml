@@ -1760,7 +1760,7 @@ description = "简介"
 
 # The vivo anti-su patch page: its three patches, and flashing them.
 [vivo]
-title = "vivo反su补丁(ovo移植)"
+title = "vivo反su补丁"
 section = "要刷入的补丁"
 su = "解除 su 限制"
 su_sub = "移除 vivo 的 su 限制，共 3 处"

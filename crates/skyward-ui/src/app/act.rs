@@ -37,6 +37,7 @@ impl App {
             Action::Browser => return vec![Effect::Browser],
             Action::BrowserCancel => return vec![Effect::BrowserCancel],
             Action::BrowserRetry => return vec![Effect::BrowserRetry],
+            Action::BrowserTempConfirm => return vec![Effect::BrowserTempConfirm],
             Action::OpenData => return self.open_data(),
             Action::Skip => {
                 if self.stack.len() > self.min_stack() {
