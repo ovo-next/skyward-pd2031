@@ -128,7 +128,7 @@ impl App {
                         Slider::Vibration => texts::toast::VIBRATION_KEYS,
                         // The panel's tracks are the finger's, not the keys':
                         // the light never comes to rest on one.
-                        Slider::SystemVolume | Slider::MediaVolume => return Vec::new(),
+                        Slider::SystemVolume | Slider::MediaVolume | Slider::MusicSeek => return Vec::new(),
                     };
                     self.say(l.pick(said), now);
                 }

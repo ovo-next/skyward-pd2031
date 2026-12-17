@@ -499,6 +499,8 @@ pub enum Action {
     MusicFilter(MusicFilter),
     /// Play the song at this place in the player's list.
     MusicPick(usize),
+    /// Play the online result at this place in the online list.
+    MusicOnlinePick(usize),
     /// Pause the playing song, or resume the paused one.
     MusicToggle,
     /// Play the next song in the list, wrapping at the end.
@@ -881,6 +883,11 @@ pub enum Effect {
     MusicPlay(String),
     /// Pause (`true`) or resume (`false`) the player process.
     MusicPause(bool),
+    /// Search free online music for these words, telling the
+    /// player with [`App::set_music_online`].
+    MusicSearch(String),
+    /// Restart the playing song at this second.
+    MusicSeek(u32),
     /// Read what the boot control holds of the slots, telling it with
     /// [`App::set_boot_slots`].
     ReadSlots,

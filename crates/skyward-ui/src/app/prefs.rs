@@ -16,6 +16,9 @@ pub enum Slider {
     SystemVolume,
     /// The media volume, the apps and the music, on the panel's other track.
     MediaVolume,
+    /// The playing song's progress bar: dragging it seeks, and
+    /// letting go restarts the song at the place chosen.
+    MusicSeek,
 }
 
 /// The step a share of the volume's span comes nearest.
@@ -804,6 +807,14 @@ impl App {
             Slider::Vibration => self.state.vibration,
             Slider::SystemVolume => self.state.system_volume as f32 / VOLUME_STEPS as f32,
             Slider::MediaVolume => self.state.media_volume as f32 / VOLUME_STEPS as f32,
+            Slider::MusicSeek => {
+                if self.state.music_dur_sec > 0 {
+                    self.state.music_pos_sec as f32
+                        / self.state.music_dur_sec as f32
+                } else {
+                    0.0
+                }
+            }
         }
     }
 
@@ -821,6 +832,15 @@ impl App {
                 self.state.media_volume = volume_step(level);
                 // A finger on the media volume leaves the phone sounding.
                 self.state.muted = false;
+            }
+            Slider::MusicSeek => {
+                // Dragging only moves the shown position; the
+                // seek itself fires on release (input.rs), so
+                // the player is not restarted per move.
+                if self.state.music_dur_sec > 0 {
+                    self.state.music_pos_sec =
+                        (level * self.state.music_dur_sec as f32) as u32;
+                }
             }
         }
         if matches!(which, Slider::Brightness | Slider::Vibration) {

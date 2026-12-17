@@ -407,8 +407,13 @@ impl Browser {
             // media34: 0 here made the UI loop poll every 1 ms for
             // the whole browser session, spinning a core against
             // WPE render/readback (presented ~30 fps, recovery
-            // laggy). 4 ms still lands inside a 60 Hz frame.
-            return 4;
+            // laggy). media35 log: wait_ms (frame standing unread)
+            // averaged 10-14 ms at the 4 ms cap, presented 8-53
+            // fps variable; the event fd wakes the loop on a frame
+            // notice, so this cap only bounds a missed/coalesced
+            // notice. 2 ms halves that worst-case added latency;
+            // an empty poll is a pipe drain + stat, not a spin.
+            return 2;
         }
         if self.frame_pending || self.next_present_us == 0 {
             return 0;

@@ -33,6 +33,9 @@ pub enum MusicFilter {
     Artist,
     /// The folders they were taken from.
     Folder,
+    /// Free online music: search Creative Commons tracks
+    /// (Openverse/Jamendo) and stream them.
+    Online,
 }
 
 /// One song the runtime found on the phone: the name the list shows
@@ -40,7 +43,10 @@ pub enum MusicFilter {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MusicSong {
     pub name: String,
+    /// A file path, or an https stream address for online songs.
     pub path: String,
+    /// Length in seconds, 0 where unknown (local files).
+    pub dur_sec: u32,
 }
 
 impl super::App {
@@ -65,6 +71,33 @@ impl super::App {
             self.state.music_playing = false;
         }
         self.refresh();
+    }
+
+    pub fn music_online_songs(&self) -> Vec<MusicSong> {
+        self.state.music_online.clone()
+    }
+
+    /// Online search results landed (or failed, with the reason
+    /// as the status line).
+    pub fn set_music_online(&mut self, songs: Vec<MusicSong>, status: String) {
+        self.state.music_online = songs;
+        self.state.music_online_status = status;
+        self.refresh();
+    }
+
+    /// The player process reports where the song stands.
+    pub fn set_music_progress(&mut self, pos_sec: u32, dur_sec: u32) {
+        if self.state.music_pos_sec != pos_sec
+            || (dur_sec > 0 && self.state.music_dur_sec != dur_sec)
+        {
+            self.state.music_pos_sec = pos_sec;
+            if dur_sec > 0 {
+                self.state.music_dur_sec = dur_sec;
+            }
+            if self.state.music_face == MusicFace::Play {
+                self.refresh();
+            }
+        }
     }
 
     /// The player process ended on its own (song finished or failed):
@@ -97,7 +130,7 @@ mod tests {
     /// that the way into them is settled before there is anything to put on
     /// them, and the shelf that is shown is the one that is filled.
     #[test]
-    fn the_four_shelves_under_the_list_each_take_the_page() {
+    fn the_five_shelves_under_the_list_each_take_the_page() {
         let (f, i) = (fonts(), info());
         let mut app = App::new(Screen::Music, W, H, PPD);
         let acts = |app: &mut App| -> Vec<Action> {
@@ -115,6 +148,7 @@ mod tests {
                 Action::MusicFilter(MusicFilter::Album),
                 Action::MusicFilter(MusicFilter::Artist),
                 Action::MusicFilter(MusicFilter::Folder),
+                Action::MusicFilter(MusicFilter::Online),
             ]
         );
         assert_eq!(

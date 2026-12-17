@@ -95,12 +95,47 @@ impl App {
             Action::MusicFilter(filter) => {
                 self.state.music_filter = filter;
                 self.refresh();
+                // The online shelf loads a first page by itself
+                // so it never stands blank; typing + Enter
+                // searches for real.
+                if filter == MusicFilter::Online
+                    && self.state.music_online.is_empty()
+                    && self.state.music_online_status.is_empty()
+                {
+                    self.state.music_online_status =
+                        "正在搜索免费音乐…".to_string();
+                    return vec![Effect::MusicSearch(
+                        self.state.music_query.to_string(),
+                    )];
+                }
+            }
+            Action::MusicOnlinePick(at) => {
+                if let Some(song) = self.state.music_online.get(at).cloned() {
+                    // The playing face and next/prev work on
+                    // music_songs; the online song joins it.
+                    let at = match self
+                        .state
+                        .music_songs
+                        .iter()
+                        .position(|s| s.path == song.path)
+                    {
+                        Some(at) => at,
+                        None => {
+                            self.state.music_songs.push(song);
+                            self.state.music_songs.len() - 1
+                        }
+                    };
+                    return self.act(Action::MusicPick(at), now);
+                }
             }
             Action::MusicPick(at) => {
                 if let Some(song) = self.state.music_songs.get(at) {
                     let path = song.path.clone();
                     self.state.music_current = Some(at);
                     self.state.music_playing = true;
+                    self.state.music_pos_sec = 0;
+                    self.state.music_dur_sec =
+                        self.state.music_songs[at].dur_sec;
                     self.state.music_face = MusicFace::Play;
                     self.refresh();
                     return vec![Effect::MusicPlay(path)];
@@ -1274,6 +1309,9 @@ impl App {
         }
         Some(match self.screen() {
             Screen::Search => &mut self.state.search,
+            Screen::Music if self.state.music_filter == MusicFilter::Online => {
+                &mut self.state.music_query
+            }
             Screen::Editor => return self.state.editor.as_mut().and_then(Editor::bar_field),
             Screen::Rename | Screen::NewFolder | Screen::NewFile => &mut self.state.new_name,
             Screen::WlanPassword => &mut self.state.password,
@@ -1484,6 +1522,16 @@ impl App {
                 return self.act(Action::SetHomeTitle, now);
             }
             Cap::Enter => match self.screen() {
+                Screen::Music
+                    if self.state.music_filter == MusicFilter::Online =>
+                {
+                    self.state.music_online_status =
+                        "正在搜索免费音乐…".to_string();
+                    self.refresh();
+                    return vec![Effect::MusicSearch(
+                        self.state.music_query.to_string(),
+                    )];
+                }
                 Screen::Search => {
                     if let Some(first) =
                         search::find_on(&self.state.search, l, |screen| self.state.offers(screen))

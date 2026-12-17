@@ -706,11 +706,12 @@ const MUSIC_FACES: [(MusicFace, Text); 2] = [(MusicFace::List, texts::music::SON
 /// names them under its two faces: every song at once, and the three ways
 /// songs are kept. Each carries what the list says while it is empty, none
 /// of the four having anything on it yet.
-const MUSIC_FILTERS: [(MusicFilter, Text, Text); 4] = [
+const MUSIC_FILTERS: [(MusicFilter, Text, Text); 5] = [
     (MusicFilter::All, texts::music::FILTER_ALL, texts::music::FILTER_ALL_EMPTY),
     (MusicFilter::Album, texts::music::FILTER_ALBUM, texts::music::FILTER_ALBUM_EMPTY),
     (MusicFilter::Artist, texts::music::FILTER_ARTIST, texts::music::FILTER_ARTIST_EMPTY),
     (MusicFilter::Folder, texts::music::FILTER_FOLDER, texts::music::FILTER_FOLDER_EMPTY),
+    (MusicFilter::Online, texts::music::FILTER_ONLINE, texts::music::FILTER_ONLINE_EMPTY),
 ];
 
 /// The row of shelves under the two faces, copied from the stock recorder's
@@ -781,7 +782,72 @@ pub fn music(cx: &Ctx) -> Frame {
         Action::MusicFace,
     ));
 
+    let mut caret = None;
+    let mut fields = Vec::new();
+    let mut pinyin_bar = None;
     match cx.state.music_face {
+        MusicFace::List if cx.state.music_filter == MusicFilter::Online => {
+            out.extend(music_filters(&mut c, t, f, l, cx.state.music_filter));
+            // Search field under the shelves; Enter searches
+            // Openverse/Jamendo CC music, a tap streams a result.
+            let field = widgets::search_field(
+                &mut c,
+                t,
+                f,
+                m.margin,
+                m.w as f32 - m.margin * 2.0,
+                m.dp(216.0),
+                &cx.state.music_query,
+                l.pick(texts::music::ONLINE_HINT),
+            );
+            out.push(Hit { rect: field.text.rect, action: Action::Caret });
+            caret = Some(field.caret);
+            fields.push((Action::Caret, field.text));
+            let mut y = m.dp(252.0);
+            if !cx.state.music_online_status.is_empty() {
+                c.text(
+                    &f.body,
+                    &cx.state.music_online_status,
+                    m.margin,
+                    y + m.dp(10.0),
+                    m.dp(14.0),
+                    t.pal.subtitle,
+                    Some(m.w as f32 - m.margin * 2.0),
+                );
+                y += m.dp(30.0);
+            }
+            let kb_top = m.h as f32 - widgets::keyboard_height(t);
+            let row_h = m.dp(52.0);
+            for (at, song) in cx.state.music_online.iter().enumerate() {
+                if y + row_h > kb_top - m.dp(8.0) {
+                    break;
+                }
+                icons::glyph(
+                    &mut c,
+                    Icon::Music,
+                    m.margin + m.dp(26.0),
+                    y + row_h / 2.0,
+                    m.dp(22.0),
+                    t.pal.chevron,
+                );
+                c.text(
+                    &f.body,
+                    &song.name,
+                    m.margin + m.dp(52.0),
+                    y + row_h / 2.0 + m.dp(6.0),
+                    m.dp(16.0),
+                    t.pal.text,
+                    Some(m.w as f32 - m.margin * 2.0 - m.dp(64.0)),
+                );
+                out.push(Hit {
+                    rect: Rect::new(m.margin, y, m.w as f32 - m.margin * 2.0, row_h),
+                    action: Action::MusicOnlinePick(at),
+                });
+                y += row_h + m.dp(4.0);
+            }
+            let (_, bar) = keyboard_hits(&mut c, t, f, cx.state, "搜索", &mut out);
+            pinyin_bar = bar;
+        }
         MusicFace::List => {
             out.extend(music_filters(&mut c, t, f, l, cx.state.music_filter));
             if cx.state.music_songs.is_empty() {
@@ -863,6 +929,9 @@ pub fn music(cx: &Ctx) -> Frame {
         bg: t.pal.bg,
         button: Some((widgets::Glyph::Gear, Action::Idle)),
         button_still: true,
+        caret,
+        fields,
+        pinyin_bar,
         ..Frame::new(t, c, out, "", m.content_top)
     }
 }
@@ -906,15 +975,29 @@ fn music_play(c: &mut Canvas, t: &Theme, f: &Fonts, l: Lang, state: &State) -> V
         c.text_center(&f.label, ask, mid, top + cover + m.dp(76.0), m.sub_px, t.pal.subtitle);
     }
 
-    // The line the count runs along, with nothing run along it yet.
+    // The progress bar: filled to where the song stands, with
+    // the times at its ends. Dragging it seeks (Slider::MusicSeek;
+    // the seek fires on release).
     let bar_y = top + cover + m.dp(114.0);
     c.fill_round_rect(x, bar_y, cover, m.dp(3.0), m.dp(1.5), t.pal.track);
+    let frac = if state.music_dur_sec > 0 {
+        (state.music_pos_sec as f32 / state.music_dur_sec as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if frac > 0.0 {
+        c.fill_round_rect(x, bar_y, cover * frac, m.dp(3.0), m.dp(1.5), t.pal.text);
+    }
+    let knob_x = x + cover * frac;
+    c.fill_round_rect(knob_x - m.dp(7.0), bar_y - m.dp(5.5), m.dp(14.0), m.dp(14.0), m.dp(7.0), t.pal.text);
+    let mmss = |sec: u32| format!("{}:{:02}", sec / 60, sec % 60);
     let base = bar_y + m.dp(26.0);
-    c.text(&f.label, "00:00", x, base, m.sub_px, t.pal.subtitle, None);
-    let end_w = c.text_width(&f.label, "00:00", m.sub_px);
+    c.text(&f.label, &mmss(state.music_pos_sec), x, base, m.sub_px, t.pal.subtitle, None);
+    let end = mmss(state.music_dur_sec);
+    let end_w = c.text_width(&f.label, &end, m.sub_px);
     c.text(
         &f.label,
-        "00:00",
+        &end,
         x + cover - end_w,
         base,
         m.sub_px,
@@ -937,10 +1020,17 @@ fn music_play(c: &mut Canvas, t: &Theme, f: &Fonts, l: Lang, state: &State) -> V
         r * 0.84,
         ink,
     );
-    let mut hits = vec![Hit {
-        rect: Rect::new(mid - r, cy - r, r * 2.0, r * 2.0),
-        action: Action::MusicToggle,
-    }];
+    let mut hits = vec![
+        Hit {
+            rect: Rect::new(mid - r, cy - r, r * 2.0, r * 2.0),
+            action: Action::MusicToggle,
+        },
+        // A fat touch band around the thin progress bar.
+        Hit {
+            rect: Rect::new(x, bar_y - m.dp(18.0), cover, m.dp(40.0)),
+            action: Action::Slider(Slider::MusicSeek),
+        },
+    ];
     for (dx, label, action) in [
         (-m.dp(96.0), "|<<", Action::MusicPrev),
         (m.dp(96.0), ">>|", Action::MusicNext),

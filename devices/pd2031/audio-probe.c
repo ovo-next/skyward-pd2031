@@ -2326,10 +2326,15 @@ static void mixer_dump_and_route(void) {
         struct mixer_ctl *mv = mixer_get_ctl_by_name(
             mx, "mono MUSIC_48000 Playback Volume");
         if (mv) {
+            int lo = mixer_ctl_get_range_min(mv);
             int hi = mixer_ctl_get_range_max(mv);
-            int rc = mixer_ctl_set_value(mv, 0, hi);
-            logf_("speaker set 'mono MUSIC_48000 Playback Volume'=%d "
-                  "rc=%d", hi, rc);
+            /* media34 log: set '=0 rc=0' -- range max read 0, so
+             * the "max volume" write was a no-op at 0. Log the
+             * range; only write when it is a real range. */
+            int rc = hi > lo ? mixer_ctl_set_value(mv, 0, hi) : -1;
+            logf_("speaker 'mono MUSIC_48000 Playback Volume' "
+                  "range %d..%d set=%d rc=%d now=%d", lo, hi, hi,
+                  rc, mixer_ctl_get_value(mv, 0));
         }
         apply_mixer_paths(mx);
     }
@@ -2361,10 +2366,57 @@ static void play_stop_handler(int sig) { (void)sig; g_play_stop = 1; }
 struct mmap_out {
     struct pcm *pcm;
     struct pcm *backend; /* hostless ADDA_DL_I2S_OUT, kept open */
-    unsigned channels, rate;
-    int started;
+    unsigned channels, rate, dev;
+    int backend_dev, linked, started, backend_started;
     unsigned long long frames_written;
 };
+
+/* media35: hw_ptr/avail are the decisive evidence media34 lacked.
+ * FE dev0 committed a full ring, avail stayed 0, pcm_start said
+ * EBADFD (already RUNNING or SETUP) and pcm_wait returned
+ * instantly 16x, so the "3 s" stall abort fired in 1 ms and the
+ * song exited 0 after 4096 frames. Log the ring state at every
+ * transition so the next log names the stuck stage. */
+static void mmap_out_state(struct mmap_out *o, const char *where) {
+    unsigned hw = 0, avail = 0;
+    struct timespec ts = {0};
+    int hrc = o->pcm ? pcm_mmap_get_hw_ptr(o->pcm, &hw, &ts) : -1;
+    int arc = o->pcm ? pcm_get_htimestamp(o->pcm, &avail, &ts) : -1;
+    logf_("pcm state %s dev%u hw_ptr=%u (rc=%d) avail=%u (rc=%d) "
+          "written=%llu linked=%d started=%d backend_started=%d",
+          where, o->dev, hw, hrc, avail, arc, o->frames_written,
+          o->linked, o->started, o->backend_started);
+}
+
+/* Start FE (and the linked hostless backend with it) after the
+ * first commit. media34 started the backend alone BEFORE any FE
+ * frame existed: prepare=0 start=EPIPE, every time. A hostless
+ * BE with no FE running has nothing to clock it; ALSA pcm_link
+ * makes FE+BE start atomically, and where link is refused the
+ * backend is started explicitly after the FE. EBADFD here means
+ * start_threshold already auto-started the FE (RUNNING), which
+ * is success, not failure. */
+static void mmap_out_start(struct mmap_out *o) {
+    if (o->started) return;
+    int src = pcm_start(o->pcm);
+    logf_("pcm_start fe dev%u rc=%d err='%s' linked=%d", o->dev,
+          src, pcm_get_error(o->pcm), o->linked);
+    if (src == 0 || src == -EBADFD || errno == EBADFD)
+        o->started = 1;
+    if (o->backend && !o->backend_started) {
+        if (o->linked && o->started) {
+            o->backend_started = 1; /* started with the FE */
+        } else {
+            int brc = pcm_start(o->backend);
+            logf_("backend hostless dev%d start-after-fe rc=%d "
+                  "err='%s'", o->backend_dev, brc,
+                  pcm_get_error(o->backend));
+            if (brc == 0 || brc == -EBADFD || errno == EBADFD)
+                o->backend_started = 1;
+        }
+    }
+    mmap_out_state(o, "after-start");
+}
 
 static int mmap_out_open(struct mmap_out *o, int card, unsigned dev,
                          unsigned rate, unsigned channels) {
@@ -2374,11 +2426,16 @@ static int mmap_out_open(struct mmap_out *o, int card, unsigned dev,
     cfg.period_size = 1024;
     cfg.period_count = 4;
     cfg.format = PCM_FORMAT_S16_LE;
-    cfg.start_threshold = 1024;
+    /* media35: full-ring start_threshold (the MTK HAL deep-buffer
+     * shape), so the FE does not auto-start on a partial commit
+     * before the backend is linked/ready; mmap_out_start() then
+     * starts FE+BE explicitly after the first full commit. */
+    cfg.start_threshold = 4096;
     cfg.stop_threshold = 4096;
     cfg.avail_min = 1024;
     memset(o, 0, sizeof(*o));
-    o->channels = channels; o->rate = rate;
+    o->channels = channels; o->rate = rate; o->dev = dev;
+    o->backend_dev = -1;
     o->pcm = pcm_open((unsigned)card, dev, PCM_OUT | PCM_MMAP, &cfg);
     if (!o->pcm) {
         logf_("pcm_open mmap card%d dev%u %uHz %uch -> NULL errno=%d %s",
@@ -2393,10 +2450,12 @@ static int mmap_out_open(struct mmap_out *o, int card, unsigned dev,
     }
     logf_("pcm_open mmap card%d dev%u %uHz %uch READY", card, dev,
           rate, channels);
-    /* media34: power the backend DAI. Without the hostless
-     * ADDA_DL_I2S_OUT stream running, DAPM never powers the
-     * DL1->ADDA->I2S3 path and the FE DMA consumes nothing
-     * (media33: ring full, avail=0, 12 s timeout kill). */
+    /* media34 opened the hostless ADDA_DL_I2S_OUT backend and
+     * started it alone before any FE frame: prepare=0,
+     * start=EPIPE on every play and at boot. media35 only
+     * prepares + pcm_link()s it here; mmap_out_start() starts
+     * FE+BE together after the first commit. At boot (sine
+     * off) nothing is started at all: no beep, no disturbance. */
     {
         FILE *f = fopen("/proc/asound/pcm", "r");
         char line[256]; int bdev = -1;
@@ -2412,11 +2471,13 @@ static int mmap_out_open(struct mmap_out *o, int card, unsigned dev,
             o->backend = pcm_open((unsigned)card, (unsigned)bdev,
                                   PCM_OUT, &bcfg);
             if (o->backend && pcm_is_ready(o->backend)) {
+                o->backend_dev = bdev;
                 int prc = pcm_prepare(o->backend);
-                int src = pcm_start(o->backend);
-                logf_("backend hostless dev%d prepare=%d start=%d "
-                      "err='%s'", bdev, prc, src,
-                      pcm_get_error(o->backend));
+                int lrc = pcm_link(o->pcm, o->backend);
+                o->linked = lrc == 0;
+                logf_("backend hostless dev%d prepare=%d link=%d "
+                      "err='%s' (start deferred to first commit)",
+                      bdev, prc, lrc, pcm_get_error(o->backend));
             } else {
                 logf_("backend hostless dev%d NOT READY: %s", bdev,
                       o->backend ? pcm_get_error(o->backend) : "NULL");
@@ -2435,35 +2496,63 @@ static int mmap_out_open(struct mmap_out *o, int card, unsigned dev,
 static long mmap_out_write(struct mmap_out *o, const short *buf,
                            unsigned frames) {
     unsigned done = 0;
-    int stalls = 0;
+    long long stall_since = 0, stall_log = 0;
+    int recovered = 0;
     while (done < frames && !g_play_stop) {
         void *areas = NULL;
         unsigned offset = 0, avail = frames - done;
         if (pcm_mmap_begin(o->pcm, &areas, &offset, &avail) < 0 ||
             !areas) {
             logf_("pcm_mmap_begin FAILED err='%s'", pcm_get_error(o->pcm));
+            mmap_out_state(o, "begin-failed");
             return done ? (long)done : -1;
         }
         if (avail == 0) {
-            /* Ring full, DMA not consuming. Try explicit start
-             * once, then give up after ~3 s instead of hanging
-             * forever (media33: sine child killed at 12 s, music
-             * pids piled up stuck). Pause is SIGSTOP, so this
-             * wall-clock stall cannot fire while paused. */
-            if (stalls == 0) {
-                int src = pcm_start(o->pcm);
-                logf_("avail=0, pcm_start rc=%d err='%s'", src,
-                      pcm_get_error(o->pcm));
+            /* Ring full, DMA not consuming yet. media34 counted
+             * pcm_wait() calls as time, but pcm_wait returns
+             * instantly on this device (POLLERR/XRUN state), so
+             * 16 "200 ms" waits burned in 1 ms and the song
+             * exited after one ring. media35: real wall clock,
+             * 3 s deadline, 10 ms sleeps, state logged, one
+             * prepare+start recovery for a true XRUN. Pause is
+             * SIGSTOP, so the deadline cannot fire while paused
+             * (the process is frozen, now_ms stands still with
+             * it in wall terms only if resumed promptly; a long
+             * pause resumes into one recovery attempt, then the
+             * deadline restarts below). */
+            long long now = now_ms();
+            if (!stall_since) {
+                stall_since = stall_log = now;
+                mmap_out_start(o);
+                mmap_out_state(o, "avail0-first");
             }
-            pcm_wait(o->pcm, 200);
-            if (++stalls > 15) {
+            if (now - stall_log >= 500) {
+                stall_log = now;
+                mmap_out_state(o, "avail0-stall");
+            }
+            if (now - stall_since > 3000) {
+                if (!recovered) {
+                    recovered = 1;
+                    int prc = pcm_prepare(o->pcm);
+                    o->started = 0;
+                    logf_("avail=0 for 3 s, XRUN recovery "
+                          "prepare rc=%d err='%s'", prc,
+                          pcm_get_error(o->pcm));
+                    mmap_out_start(o);
+                    stall_since = now_ms();
+                    continue;
+                }
                 logf_("mmap stall abort: DMA not consuming after "
-                      "%llu frames", o->frames_written);
+                      "%llu frames (wall-clock 3 s + recovery)",
+                      o->frames_written);
+                mmap_out_state(o, "stall-abort");
                 return done ? (long)done : -1;
             }
+            int wrc = pcm_wait(o->pcm, 50);
+            if (wrc < 0) usleep(10000); /* instant-return guard */
             continue;
         }
-        stalls = 0;
+        stall_since = 0;
         if (o->frames_written == 0)
             logf_("mmap areas=%p offset=%u avail=%u align16=%d",
                   areas, offset, avail,
@@ -2482,19 +2571,62 @@ static long mmap_out_write(struct mmap_out *o, const short *buf,
         }
         int committed = pcm_mmap_commit(o->pcm, offset, avail);
         if (committed < 0) {
-            logf_("pcm_mmap_commit FAILED err='%s', pcm_prepare",
+            logf_("pcm_mmap_commit FAILED err='%s'",
                   pcm_get_error(o->pcm));
+            mmap_out_state(o, "commit-failed");
+            if (recovered) return done ? (long)done : -1;
+            recovered = 1;
             pcm_prepare(o->pcm);
             o->started = 0;
-            if (++stalls > 25) return done ? (long)done : -1;
             continue;
         }
         done += (unsigned)committed;
         o->frames_written += (unsigned)committed;
-        if (!o->started && o->frames_written >= 1024)
-            o->started = 1; /* auto-started by start_threshold */
+        /* First commit stands in the ring: start FE+BE now
+         * (linked atomically where pcm_link held). */
+        if (!o->started) mmap_out_start(o);
     }
     return (long)done;
+}
+
+/* media35 dev selection: commit one ring of silence (explicit
+ * play only, never at boot) and watch whether DMA consumes it.
+ * media34 assumed dev0 and died on it; if dev0's DAPM path is
+ * not the speaker FE, another Playback_* FE may consume. A dev
+ * that consumes silence will consume the song; a dev that does
+ * not is closed and the next is tried, each bounded. */
+static int mmap_out_consumes(struct mmap_out *o, int wait_ms) {
+    static const short zeros[4096 * 2];
+    void *areas = NULL;
+    unsigned offset = 0, avail = 4096;
+    if (pcm_mmap_begin(o->pcm, &areas, &offset, &avail) < 0 ||
+        !areas || avail == 0) {
+        logf_("probe dev%u begin FAILED avail=%u err='%s'", o->dev,
+              avail, pcm_get_error(o->pcm));
+        return 0;
+    }
+    volatile uint32_t *dst = (volatile uint32_t *)areas + offset;
+    for (unsigned i = 0; i < avail; i++) dst[i] = 0;
+    (void)zeros;
+    int committed = pcm_mmap_commit(o->pcm, offset, avail);
+    logf_("probe dev%u committed=%d/%u", o->dev, committed, avail);
+    if (committed <= 0) return 0;
+    o->frames_written += (unsigned)committed;
+    mmap_out_start(o);
+    long long t0 = now_ms();
+    while (now_ms() - t0 < wait_ms && !g_play_stop) {
+        int a = pcm_mmap_avail(o->pcm);
+        if (a > 0) {
+            logf_("probe dev%u CONSUMES avail=%d after %lld ms",
+                  o->dev, a, now_ms() - t0);
+            mmap_out_state(o, "probe-ok");
+            return 1;
+        }
+        usleep(20000);
+    }
+    logf_("probe dev%u no consumption in %d ms", o->dev, wait_ms);
+    mmap_out_state(o, "probe-dead");
+    return 0;
 }
 
 static void mmap_out_close(struct mmap_out *o, int drain) {
@@ -2503,6 +2635,8 @@ static void mmap_out_close(struct mmap_out *o, int drain) {
         /* Let the ring (4x1024 frames) play out. */
         usleep((useconds_t)(4096ULL * 1000000ULL / o->rate) + 50000);
     }
+    mmap_out_state(o, "close");
+    if (o->linked) pcm_unlink(o->pcm);
     pcm_stop(o->pcm);
     pcm_close(o->pcm);
     o->pcm = NULL;
@@ -2838,10 +2972,38 @@ struct decoder {
     drflac *flac;
     mp3dec_t mp3;
     uint8_t *mp3_data;
-    size_t mp3_len, mp3_pos;
+    size_t mp3_len, mp3_pos, mp3_cap;
     short mp3_pcm[MINIMP3_MAX_SAMPLES_PER_FRAME];
     unsigned mp3_have, mp3_at;
+    /* media35 online streaming: the runtime downloads an mp3 to
+     * /tmp/skyward-music/ while we play it. mp3_file stays open,
+     * refill appends what arrived; "<path>.done" marks the
+     * download complete, until then EOF means wait, not end. */
+    FILE *mp3_file;
+    char mp3_path[512];
+    int mp3_streaming, mp3_final;
+    unsigned mp3_bitrate_kbps;
+    unsigned long long total_frames; /* 0 = unknown */
 };
+
+static int mp3_refill(struct decoder *d) {
+    if (!d->mp3_file || d->mp3_final) return 0;
+    if (d->mp3_len == d->mp3_cap) {
+        size_t cap = d->mp3_cap ? d->mp3_cap * 2 : (1 << 20);
+        uint8_t *p = realloc(d->mp3_data, cap);
+        if (!p) { d->mp3_final = 1; return 0; }
+        d->mp3_data = p; d->mp3_cap = cap;
+    }
+    size_t got = fread(d->mp3_data + d->mp3_len, 1,
+                       d->mp3_cap - d->mp3_len, d->mp3_file);
+    if (got > 0) { d->mp3_len += got; return 1; }
+    clearerr(d->mp3_file);
+    if (!d->mp3_streaming) { d->mp3_final = 1; return 0; }
+    char done[560];
+    snprintf(done, sizeof(done), "%s.done", d->mp3_path);
+    if (access(done, F_OK) == 0) { d->mp3_final = 1; return 0; }
+    return -1; /* still downloading */
+}
 
 static long decoder_pull(struct decoder *d, short *buf, unsigned frames) {
     if (d->kind == 1)
@@ -2851,6 +3013,19 @@ static long decoder_pull(struct decoder *d, short *buf, unsigned frames) {
     unsigned done = 0;
     while (done < frames) {
         if (d->mp3_at >= d->mp3_have) {
+            /* Keep at least a frame's worth ahead; refill (and,
+             * streaming, wait for the download) at the tail. */
+            int waited = 0;
+            while (d->mp3_len - d->mp3_pos < 8192) {
+                int r = mp3_refill(d);
+                if (r > 0) continue;
+                if (r == 0) break;
+                if (g_play_stop || ++waited > 600) {
+                    d->mp3_final = 1;
+                    break;
+                }
+                usleep(100000);
+            }
             if (d->mp3_pos >= d->mp3_len) break;
             mp3dec_frame_info_t info;
             int samples = mp3dec_decode_frame(
@@ -2861,6 +3036,8 @@ static long decoder_pull(struct decoder *d, short *buf, unsigned frames) {
             if (samples <= 0) continue;
             d->rate = (unsigned)info.hz;
             d->channels = (unsigned)info.channels;
+            if (info.bitrate_kbps > 0)
+                d->mp3_bitrate_kbps = (unsigned)info.bitrate_kbps;
             d->mp3_have = (unsigned)samples;
             d->mp3_at = 0;
         }
@@ -2880,7 +3057,15 @@ static int has_ext(const char *path, const char *ext) {
     return a > b && !strcasecmp(path + a - b, ext);
 }
 
-static int play_file(const char *path) {
+/* Position for the UI progress bar: "pos_sec dur_sec". */
+static void play_pos_write(unsigned pos_sec, unsigned dur_sec) {
+    FILE *f = fopen("/tmp/skyward-music-pos", "w");
+    if (!f) return;
+    fprintf(f, "%u %u\n", pos_sec, dur_sec);
+    fclose(f);
+}
+
+static int play_file(const char *path, unsigned start_sec) {
     signal(SIGTERM, play_stop_handler);
     signal(SIGINT, play_stop_handler);
     struct decoder d;
@@ -2890,22 +3075,36 @@ static int play_file(const char *path) {
             logf_("play: cannot open wav %s", path); return 2;
         }
         d.kind = 1; d.rate = d.wav.sampleRate; d.channels = d.wav.channels;
+        d.total_frames = d.wav.totalPCMFrameCount;
     } else if (has_ext(path, ".flac")) {
         d.flac = drflac_open_file(path, NULL);
         if (!d.flac) { logf_("play: cannot open flac %s", path); return 2; }
         d.kind = 2; d.rate = d.flac->sampleRate; d.channels = d.flac->channels;
+        d.total_frames = d.flac->totalPCMFrameCount;
     } else if (has_ext(path, ".mp3")) {
-        FILE *f = fopen(path, "rb");
-        if (!f) { logf_("play: cannot open %s errno=%d", path, errno); return 2; }
-        fseek(f, 0, SEEK_END);
-        long len = ftell(f);
-        fseek(f, 0, SEEK_SET);
-        d.mp3_data = malloc(len > 0 ? (size_t)len : 1);
-        if (!d.mp3_data || fread(d.mp3_data, 1, (size_t)len, f) != (size_t)len) {
-            logf_("play: cannot read %s", path); fclose(f); return 2;
+        d.mp3_file = fopen(path, "rb");
+        if (!d.mp3_file) {
+            logf_("play: cannot open %s errno=%d", path, errno);
+            return 2;
         }
-        fclose(f);
-        d.mp3_len = (size_t)len;
+        snprintf(d.mp3_path, sizeof(d.mp3_path), "%s", path);
+        d.mp3_streaming =
+            strstr(path, "/skyward-music/") != NULL &&
+            access("/tmp/skyward-music/.streaming", F_OK) == 0;
+        while (mp3_refill(&d) > 0 && d.mp3_len < (4u << 20)) {}
+        if (d.mp3_len == 0) {
+            /* Streaming with nothing downloaded yet: wait for
+             * the first bytes instead of failing the song. */
+            for (int i = 0; i < 300 && d.mp3_len == 0; i++) {
+                if (mp3_refill(&d) > 0) break;
+                usleep(100000);
+            }
+        }
+        if (d.mp3_len == 0) {
+            logf_("play: cannot read %s", path);
+            fclose(d.mp3_file);
+            return 2;
+        }
         mp3dec_init(&d.mp3);
         d.kind = 3; d.rate = 44100; d.channels = 2;
         /* Prime one frame so rate/channels are real before opening PCM. */
@@ -2923,7 +3122,31 @@ static int play_file(const char *path) {
         logf_("play: bad format rate=%u ch=%u", d.rate, d.channels);
         return 2;
     }
-    logf_("play: %s kind=%d rate=%u ch=%u", path, d.kind, d.rate, d.channels);
+    logf_("play: %s kind=%d rate=%u ch=%u start=%us streaming=%d",
+          path, d.kind, d.rate, d.channels, start_sec,
+          d.mp3_streaming);
+    if (start_sec > 0) {
+        unsigned long long target =
+            (unsigned long long)start_sec * d.rate;
+        if (d.kind == 1) drwav_seek_to_pcm_frame(&d.wav, target);
+        else if (d.kind == 2) drflac_seek_to_pcm_frame(d.flac, target);
+        else {
+            /* mp3: decode-and-discard to the target (exact,
+             * ~1-2 s CPU for a whole song; byte-skip would land
+             * mid-frame and guess the bitrate). */
+            static short sink[8192 * 2];
+            unsigned long long skipped = 0;
+            while (skipped < target && !g_play_stop) {
+                unsigned want = target - skipped > 8192
+                    ? 8192 : (unsigned)(target - skipped);
+                long got = decoder_pull(&d, sink, want);
+                if (got <= 0) break;
+                skipped += (unsigned long long)got;
+            }
+            logf_("play: seek skipped %llu/%llu frames", skipped,
+                  target);
+        }
+    }
 
     if (card_count() <= 0 && env_off("WPE_AUDIO_PLAY_FORCE") &&
         !getenv("WPE_AUDIO_PLAY_FORCE")) {
@@ -2936,10 +3159,32 @@ static int play_file(const char *path) {
     int ndevs = playback_devs(card, devs, 16);
     struct mmap_out out;
     int opened = 0;
-    for (int i = 0; i < ndevs && !opened; i++)
-        opened = mmap_out_open(&out, card, devs[i], 48000, 2) == 0;
-    if (!opened) { logf_("play: no mmap PCM dev opened"); return 3; }
-    route_reapply();
+    /* media35: try each Playback_* FE (dev0..9 = DL1/DL12/DL2..9;
+     * HDMI dev21 and hostless dev22+ cannot be the speaker) and
+     * keep the first whose DMA actually consumes a silent ring.
+     * WPE_AUDIO_PLAY_DEV forces one dev. Worst case ~6 s of
+     * bounded probing on explicit play, with per-dev hw_ptr/
+     * avail evidence, instead of media34's instant exit on dev0. */
+    const char *force = getenv("WPE_AUDIO_PLAY_DEV");
+    for (int i = 0; i < ndevs && !opened && !g_play_stop; i++) {
+        if (devs[i] > 9) continue;
+        if (force && devs[i] != (unsigned)atoi(force)) continue;
+        if (mmap_out_open(&out, card, devs[i], 48000, 2) < 0)
+            continue;
+        route_reapply();
+        if (mmap_out_consumes(&out, devs[i] == 0 ? 1500 : 500)) {
+            opened = 1;
+            logf_("play: using dev%u (DMA consumes)", devs[i]);
+        } else {
+            mmap_out_close(&out, 0);
+        }
+    }
+    if (!opened) {
+        logf_("play: NO Playback FE consumed a ring -- DAPM/"
+              "backend path dead on every dev; next step is HAL "
+              "route (audio.primary) then mmap, not more guessing");
+        return 3;
+    }
 
     /* Streaming linear resample to 48k stereo with phase carry. */
     static short in_buf[8192 * 2];
@@ -2949,7 +3194,17 @@ static int play_file(const char *path) {
     double step = (double)d.rate / 48000.0;
     short last_l = 0, last_r = 0;
     int eof = 0;
-    long long t0 = now_ms(), last_log = t0;
+    long long t0 = now_ms(), last_log = t0, last_pos = 0;
+    unsigned dur_sec = 0;
+    if (d.total_frames && d.rate)
+        dur_sec = (unsigned)(d.total_frames / d.rate);
+    else if (d.kind == 3 && d.mp3_bitrate_kbps) {
+        struct stat st;
+        if (stat(path, &st) == 0 && st.st_size > 0)
+            dur_sec = (unsigned)((unsigned long long)st.st_size * 8 /
+                                 (d.mp3_bitrate_kbps * 1000ULL));
+    }
+    play_pos_write(start_sec, dur_sec);
     while (!g_play_stop) {
         unsigned produced = 0;
         while (produced < 4096 && !g_play_stop) {
@@ -2990,6 +3245,15 @@ static int play_file(const char *path) {
             logf_("play: mmap write failed");
             break;
         }
+        if (now_ms() - last_pos > 500) {
+            last_pos = now_ms();
+            unsigned at = start_sec +
+                (unsigned)(out.frames_written / 48000);
+            if (!dur_sec && d.kind == 3 && d.mp3_bitrate_kbps &&
+                d.mp3_final)
+                dur_sec = at;
+            play_pos_write(at, dur_sec);
+        }
         if (now_ms() - last_log > 10000) {
             last_log = now_ms();
             logf_("play: %llu frames (%.1f s) written",
@@ -3003,13 +3267,15 @@ static int play_file(const char *path) {
     mmap_out_close(&out, 1);
     if (d.kind == 1) drwav_uninit(&d.wav);
     if (d.kind == 2) drflac_close(d.flac);
+    if (d.mp3_file) fclose(d.mp3_file);
     free(d.mp3_data);
     return 0;
 }
 
 int main(int argc, char **argv) {
     if (argc >= 3 && !strcmp(argv[1], "play"))
-        return play_file(argv[2]);
+        return play_file(argv[2],
+                         argc >= 4 ? (unsigned)atoi(argv[3]) : 0);
     g_t0 = now_ms();
     alarm(25); /* backstop; launcher kills at 15 s, phases self-bound */
     logf_("start pid=%d uid=%d sine=%d hal=%d route=%d init=%d "

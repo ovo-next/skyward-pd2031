@@ -911,6 +911,9 @@ impl App {
                 // Let go, the strength slider taps the motor as strongly as
                 // it was left at.
                 Drag::Slider(Slider::Vibration, _) if self.state.vibrate => fx.push(Effect::Haptic),
+                Drag::Slider(Slider::MusicSeek, _) => {
+                    fx.push(Effect::MusicSeek(self.state.music_pos_sec))
+                }
                 _ => {}
             },
         }

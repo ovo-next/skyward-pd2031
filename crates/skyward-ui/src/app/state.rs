@@ -375,6 +375,16 @@ pub struct State {
     pub music_current: Option<usize>,
     /// Whether that song is sounding (not paused, not ended).
     pub music_playing: bool,
+    /// Online search results, and what the online shelf says
+    /// about them (searching, failed, source credit).
+    pub music_online: Vec<MusicSong>,
+    pub music_online_status: String,
+    /// The online search words, typed on the player's keyboard.
+    pub music_query: Line,
+    /// Where the playing song stands, and how long it is
+    /// (seconds; duration 0 until known).
+    pub music_pos_sec: u32,
+    pub music_dur_sec: u32,
     /// Which of the tasks page's three faces the page shows: the processes,
     /// the services or the performance.
     pub tasks_face: TasksFace,
@@ -587,6 +597,11 @@ impl Default for State {
             music_scanned: false,
             music_current: None,
             music_playing: false,
+            music_online: Vec::new(),
+            music_online_status: String::new(),
+            music_query: Line::default(),
+            music_pos_sec: 0,
+            music_dur_sec: 0,
             tasks_face: TasksFace::Process,
             perf: skyward_info::perf::Reading::default(),
             store_face: StoreFace::Home,
