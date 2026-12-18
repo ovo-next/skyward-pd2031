@@ -2122,6 +2122,11 @@ struct Pages<'a> {
     /// its progress bar shows a real duration from the first
     /// second (a streaming file's size cannot say it yet).
     music_dur: u32,
+    /// media41 anti-respawn: when the player last spawned, and
+    /// how many times in a row it died almost instantly.
+    music_spawned_at: Option<Instant>,
+    music_rapid_exits: u32,
+    music_last_spawn: Option<(String, u32, Instant)>,
 }
 
 /// What online music work tells the pages.
@@ -2548,6 +2553,9 @@ impl<'a> Pages<'a> {
             music_file: None,
             music_stream_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             music_dur: 0,
+            music_spawned_at: None,
+            music_rapid_exits: 0,
+            music_last_spawn: None,
         })
     }
 
@@ -3499,6 +3507,36 @@ impl Pages<'_> {
     }
 
     fn music_play_file(&mut self, file: &str, start_sec: u32) {
+        // media41: never spawn at/past the end (instant EOF ->
+        // respawn loop, 38 spawns in media40 log), and debounce
+        // an identical spawn within 2 s / after rapid exits.
+        let start_sec = if self.music_dur > 0 && start_sec >= self.music_dur {
+            0
+        } else {
+            start_sec
+        };
+        if let Some((f, sec, at)) = &self.music_last_spawn {
+            if f == file && *sec == start_sec && at.elapsed().as_secs() < 2 {
+                let _ = skyward_sys::kmsg(
+                    "music: spawn debounced (identical play <2s)",
+                );
+                return;
+            }
+        }
+        if self.music_rapid_exits >= 3 {
+            if let Some(at) = self.music_spawned_at {
+                if at.elapsed().as_secs() < 10 {
+                    let _ = skyward_sys::kmsg(
+                        "music: player failing instantly, backing off 10s (no auto-respawn)",
+                    );
+                    self.app.music_ended();
+                    return;
+                }
+            }
+            self.music_rapid_exits = 0;
+        }
+        self.music_last_spawn =
+            Some((file.to_string(), start_sec, Instant::now()));
         self.music_file = Some(file.to_string());
         match std::process::Command::new("/system/bin/audio-probe")
             .arg("play")
@@ -3513,6 +3551,7 @@ impl Pages<'_> {
                     self.music_dur,
                     child.id()
                 ));
+                self.music_spawned_at = Some(Instant::now());
                 self.music_child = Some(child);
             }
             Err(e) => {
@@ -3597,6 +3636,11 @@ impl Pages<'_> {
     /// Seek: restart the decoder at the chosen second (the
     /// stream download, if any, keeps running).
     fn music_seek(&mut self, sec: u32) {
+        let sec = if self.music_dur > 0 {
+            sec.min(self.music_dur.saturating_sub(1))
+        } else {
+            sec
+        };
         if let Some(file) = self.music_file.clone() {
             if let Some(mut child) = self.music_child.take() {
                 unsafe {
@@ -3678,8 +3722,20 @@ impl Pages<'_> {
         if let Some(child) = self.music_child.as_mut() {
             match child.try_wait() {
                 Ok(Some(status)) => {
+                    // media41: instant exit = failure, not song
+                    // end. Count it; never auto-advance/respawn.
+                    let lived = self
+                        .music_spawned_at
+                        .map(|at| at.elapsed().as_secs())
+                        .unwrap_or(99);
+                    if lived < 3 {
+                        self.music_rapid_exits += 1;
+                    } else {
+                        self.music_rapid_exits = 0;
+                    }
                     let _ = skyward_sys::kmsg(&format!(
-                        "music: player ended {status}"
+                        "music: player ended {status} after {lived}s rapid_exits={} (no auto-advance)",
+                        self.music_rapid_exits
                     ));
                     self.music_child = None;
                     self.app.music_ended();

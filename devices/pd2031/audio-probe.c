@@ -2317,6 +2317,7 @@ static int ctl_set_zero(struct mixer_ctl *ctl) {
  * heuristic flipped every speakerish/dl1 bool on, and vendor
  * mixer_paths speaker paths can enable dsp_* processing --
  * both can power DAPM widgets that expect a loaded ADSP. */
+static int g_route_dl = 1; /* media41: 1 or 12 (matrix variant) */
 static void afe_dsp_off_and_narrow(struct mixer *mx) {
     unsigned n = mixer_get_num_ctls(mx);
     int dsp_off = 0, dsp_present = 0, cleared = 0, kept = 0;
@@ -2333,6 +2334,7 @@ static void afe_dsp_off_and_narrow(struct mixer *mx) {
         if (is_dsp_en) {
             dsp_present++;
             int before = mixer_ctl_get_value(ctl, 0);
+            if (before == 0) continue; /* media41: no redundant write */
             int rc = ctl_set_zero(ctl);
             logf_("afe dsp-off '%s' %d->0 rc=%d now=%d", name,
                   before, rc, mixer_ctl_get_value(ctl, 0));
@@ -2343,9 +2345,10 @@ static void afe_dsp_off_and_narrow(struct mixer *mx) {
         int keep =
             !strncasecmp(name, "I2S3_CH", 7) ||
             !strncasecmp(name, "ADDA_DL_CH", 10);
-        int dl1_src = name_has(name, " DL1_CH");
+        int dl1_src = name_has(name, g_route_dl == 12 ? " DL12_CH" : " DL1_CH");
         if (keep && dl1_src) { kept++; continue; }
         if (!dl1_src && !keep) continue;
+        if (!dl1_src && keep && !name_has(name, " DL")) continue;
         /* DL1 into any other sink, or a non-DL1 source into
          * I2S3/ADDA_DL: clear it if it is on. */
         if (mixer_ctl_get_value(ctl, 0) != 0) {
@@ -2363,13 +2366,17 @@ static void afe_dsp_off_and_narrow(struct mixer *mx) {
  * post-open reapply: DL1 -> I2S3 (MTK_SPK_I2S_OUT_TYPE=3) ->
  * tfa SmartPA, plus DL1 -> ADDA_DL for the codec HP path. */
 static void apply_speaker_route(struct mixer *mx) {
-    static const struct { const char *n, *v; } spk[] = {
+    char adda1[40], adda2[40], i2s1[40], i2s2[40];
+    snprintf(adda1, sizeof(adda1), "ADDA_DL_CH1 DL%d_CH1", g_route_dl);
+    snprintf(adda2, sizeof(adda2), "ADDA_DL_CH2 DL%d_CH2", g_route_dl);
+    snprintf(i2s1, sizeof(i2s1), "I2S3_CH1 DL%d_CH1", g_route_dl);
+    snprintf(i2s2, sizeof(i2s2), "I2S3_CH2 DL%d_CH2", g_route_dl);
+    const struct { const char *n, *v; } spk[] = {
         {"SmartPA Switch", "1"}, {"Ext_Speaker_Amp Switch", "1"},
         {"Vivo MI2S Clock", "ON"},
         {"HPL Mux", "LoudSPK Playback"},
         {"HPR Mux", "LoudSPK Playback"},
-        {"ADDA_DL_CH1 DL1_CH1", "1"}, {"ADDA_DL_CH2 DL1_CH2", "1"},
-        {"I2S3_CH1 DL1_CH1", "1"}, {"I2S3_CH2 DL1_CH2", "1"},
+        {adda1, "1"}, {adda2, "1"}, {i2s1, "1"}, {i2s2, "1"},
         {"mono mute", "0"}, {NULL, NULL}
     };
     /* DSP off + clear competing routes first, then set only
@@ -2378,6 +2385,21 @@ static void apply_speaker_route(struct mixer *mx) {
     for (int i = 0; spk[i].n; i++) {
         struct mixer_ctl *c = mixer_get_ctl_by_name(mx, spk[i].n);
         if (!c) { logf_("speaker ctl '%s' ABSENT", spk[i].n); continue; }
+        /* media41: skip controls already at target. Re-writing
+         * SmartPA/MI2S/HPL/HPR on every track toggled the amp
+         * and popped audibly ('de') on prev/next (media40 log:
+         * route_reapply set them 38x). State persists across
+         * tracks; only a real change is written. */
+        int cur = mixer_ctl_get_value(c, 0);
+        if (mixer_ctl_get_type(c) == MIXER_CTL_TYPE_ENUM) {
+            int want = -1;
+            for (unsigned k = 0; k < 16; k++) {
+                const char *e = mixer_ctl_get_enum_string(c, k);
+                if (!e) break;
+                if (!strcasecmp(e, spk[i].v)) { want = (int)k; break; }
+            }
+            if (want >= 0 && cur == want) continue;
+        } else if (cur == atoi(spk[i].v)) continue;
         int rc = mixer_ctl_get_type(c) == MIXER_CTL_TYPE_ENUM
             ? mixer_ctl_set_enum_by_string(c, spk[i].v)
             : mixer_ctl_set_value(c, 0, atoi(spk[i].v));
@@ -2390,7 +2412,8 @@ static void apply_speaker_route(struct mixer *mx) {
     if (mv) {
         int lo = mixer_ctl_get_range_min(mv);
         int hi = mixer_ctl_get_range_max(mv);
-        int rc = hi > lo ? mixer_ctl_set_value(mv, 0, hi) : -1;
+        int rc = (hi > lo && mixer_ctl_get_value(mv, 0) != hi)
+                     ? mixer_ctl_set_value(mv, 0, hi) : 0;
         logf_("speaker 'mono MUSIC_48000 Playback Volume' "
               "range %d..%d set=%d rc=%d now=%d", lo, hi, hi,
               rc, mixer_ctl_get_value(mv, 0));
@@ -2539,6 +2562,8 @@ struct mmap_out {
     struct pcm *backend; /* hostless ADDA_DL_I2S_OUT, kept open */
     unsigned channels, rate, dev;
     int backend_dev, linked, started, backend_started;
+    unsigned start_threshold; /* media41 matrix */
+    int start_order; /* 0 FE-then-BE, 1 BE-first, 2 FE-manual-then-BE */
     unsigned long long frames_written;
 };
 
@@ -2589,8 +2614,9 @@ static void mmap_out_start(struct mmap_out *o) {
     mmap_out_state(o, "after-start");
 }
 
-static int mmap_out_open(struct mmap_out *o, int card, unsigned dev,
-                         unsigned rate, unsigned channels) {
+static int mmap_out_open_ex(struct mmap_out *o, int card, unsigned dev,
+                         unsigned rate, unsigned channels,
+                         unsigned start_threshold, int start_order) {
     struct pcm_config cfg = {0};
     cfg.channels = channels;
     cfg.rate = rate;
@@ -2601,10 +2627,12 @@ static int mmap_out_open(struct mmap_out *o, int card, unsigned dev,
      * shape), so the FE does not auto-start on a partial commit
      * before the backend is linked/ready; mmap_out_start() then
      * starts FE+BE explicitly after the first full commit. */
-    cfg.start_threshold = 4096;
+    cfg.start_threshold = start_threshold ? start_threshold : 4096;
     cfg.stop_threshold = 4096;
     cfg.avail_min = 1024;
     memset(o, 0, sizeof(*o));
+    o->start_threshold = cfg.start_threshold;
+    o->start_order = start_order;
     o->channels = channels; o->rate = rate; o->dev = dev;
     o->backend_dev = -1;
     /* media40: backend FIRST. The hostless ADDA_DL_I2S_OUT
@@ -2676,6 +2704,11 @@ static int mmap_out_open(struct mmap_out *o, int card, unsigned dev,
               strerror(lerr), pcm_get_error(o->backend));
     }
     return 0;
+}
+
+static int mmap_out_open(struct mmap_out *o, int card, unsigned dev,
+                         unsigned rate, unsigned channels) {
+    return mmap_out_open_ex(o, card, dev, rate, channels, 4096, 0);
 }
 
 /* Write S16 interleaved frames; returns frames written or -1. */
@@ -2793,6 +2826,20 @@ static int mmap_out_consumes(struct mmap_out *o, int wait_ms) {
     }
     volatile uint32_t *dst = (volatile uint32_t *)areas + offset;
     for (unsigned i = 0; i < avail; i++) dst[i] = 0;
+    /* media41 start-order matrix (explicit play only, bounded,
+     * no HAL/writei): 1 = backend pcm_start BEFORE FE commit;
+     * 2 = FE manual pcm_start before commit, backend after. */
+    if (o->start_order == 1 && o->backend && !o->backend_started) {
+        int brc = pcm_start(o->backend);
+        logf_("matrix BE-first backend dev%d pcm_start rc=%d err='%s'",
+              o->backend_dev, brc, pcm_get_error(o->backend));
+        if (brc == 0) o->backend_started = 1;
+    } else if (o->start_order == 2 && !o->started) {
+        int src = pcm_start(o->pcm);
+        logf_("matrix FE-manual fe dev%u pcm_start(pre-commit) rc=%d "
+              "err='%s'", o->dev, src, pcm_get_error(o->pcm));
+        if (src == 0) o->started = 1;
+    }
     int committed = pcm_mmap_commit(o->pcm, offset, avail);
     logf_("probe dev%u committed=%d/%u", o->dev, committed, avail);
     if (committed <= 0) {
@@ -2800,7 +2847,16 @@ static int mmap_out_consumes(struct mmap_out *o, int wait_ms) {
         return 0;
     }
     o->frames_written += (unsigned)committed;
-    mmap_out_start(o);
+    if (o->start_order == 2 && o->backend && !o->backend_started) {
+        int brc = pcm_start(o->backend);
+        logf_("matrix FE-manual backend dev%d pcm_start(after-fe) "
+              "rc=%d err='%s'", o->backend_dev, brc,
+              pcm_get_error(o->backend));
+        if (brc == 0) o->backend_started = 1;
+        mmap_out_state(o, "after-start");
+    } else if (!o->started) {
+        mmap_out_start(o);
+    }
     /* media40: judge by the consumer -- hw_ptr advancing or
      * avail reopening within the bounded wait (~700 ms). */
     unsigned hw0 = 0;
@@ -4545,6 +4601,34 @@ static int play_silent_fallback(struct decoder *d,
     struct play_writer pw = { &sw, silent_writer_write,
                               silent_progress_frames, NULL, 48000 };
     int rc = play_stream_loop(d, &pw, start_sec, dur_sec);
+    /* media41: decoder EOF before known duration (media40:
+     * start=dur seek -> paced=0 instant exit -> UI respawned
+     * the player 38x). Pace the full remaining duration in
+     * realtime, writing progress, so the player lives as long
+     * as the song. Slice-counted, so SIGSTOP pause is safe. */
+    if (!g_play_stop && *dur_sec > start_sec) {
+        unsigned long long paced_sec = sw.base / 48000;
+        unsigned remain = (*dur_sec - start_sec > paced_sec)
+            ? (unsigned)(*dur_sec - start_sec - paced_sec) : 0;
+        if (remain > 2) {
+            logf_("play: silent fallback pacing remaining %us "
+                  "(decoder EOF early, paced=%llu) -- realtime, "
+                  "progress written", remain, sw.base);
+            unsigned long long total_ms =
+                (unsigned long long)remain * 1000ULL;
+            unsigned long long done_ms = 0;
+            while (done_ms < total_ms && !g_play_stop) {
+                usleep(100000);
+                done_ms += 100;
+                if (done_ms % 500 == 0)
+                    play_pos_write(start_sec +
+                        (unsigned)((sw.base +
+                            done_ms * 48ULL) / 48000), *dur_sec);
+            }
+            sw.base += total_ms * 48ULL;
+            play_pos_write(*dur_sec, *dur_sec);
+        }
+    }
     logf_("play: silent fallback done rc=%d paced=%llu frames "
           "stop=%d", rc, sw.base, (int)g_play_stop);
     return 0;
@@ -4674,6 +4758,11 @@ static int play_file(const char *path, unsigned start_sec,
     sa.sa_handler = play_stop_handler;
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
+    if (known_dur_sec && start_sec >= known_dur_sec) {
+        logf_("play: start=%us >= dur=%us, restarting from 0 "
+              "(media41 anti-respawn)", start_sec, known_dur_sec);
+        start_sec = 0;
+    }
     struct decoder d;
     memset(&d, 0, sizeof(d));
     if (has_ext(path, ".wav")) {
@@ -4688,7 +4777,17 @@ static int play_file(const char *path, unsigned start_sec,
         d.kind = 2; d.rate = d.flac->sampleRate; d.channels = d.flac->channels;
         d.total_frames = d.flac->totalPCMFrameCount;
     } else if (has_ext(path, ".mp3")) {
-        d.mp3_file = fopen(path, "rb");
+        /* media41: first-play race -- UI spawns us before the
+         * stream thread creates the cache file (errno=2 seen).
+         * Wait up to 5 s for it to appear. */
+        for (int i = 0; i < 50 && !g_play_stop; i++) {
+            d.mp3_file = fopen(path, "rb");
+            if (d.mp3_file) break;
+            if (errno != ENOENT) break;
+            if (i == 0)
+                logf_("play: %s not ready (errno=2), waiting", path);
+            usleep(100000);
+        }
         if (!d.mp3_file) {
             logf_("play: cannot open %s errno=%d", path, errno);
             return 2;
@@ -4799,33 +4898,71 @@ static int play_file(const char *path, unsigned start_sec,
         logf_("play: no ALSA card -- skipping AFE attempt");
     } else if (!g_play_stop) {
         ensure_snd_nodes();
-        /* Step 1+2: dsp_*_en/swdsp off, route narrowed to
-         * DL1->I2S3 + DL1->ADDA_DL, SmartPA/MI2S/HPL/HPR. */
         mixer_dump_and_route();
         int card = g_pcm_card >= 0 ? g_pcm_card : 0;
         const char *force = getenv("WPE_AUDIO_PLAY_DEV");
         unsigned dev = force ? (unsigned)atoi(force) : 0;
-        /* Step 3+4: backend hostless opened+prepared BEFORE
-         * FE dev0 mmap (inside mmap_out_open), route reapply,
-         * commit silent ring, hw_ptr/avail check ~700 ms. */
-        logf_("play: pure AFE attempt card%d fe dev%u "
-              "(dsp-off + narrow route done, backend-first, "
-              "700 ms consumption check)", card, dev);
-        if (mmap_out_open(&out, card, dev, 48000, 2) == 0) {
-            route_reapply();
-            if (mmap_out_consumes(&out, 700)) {
-                opened = 1;
-                logf_("play: using dev%u (DMA consumes, pure "
-                      "AFE) -- real audio through mmap ring",
-                      dev);
-            } else {
-                mmap_out_close(&out, 0);
-                logf_("play: AFE dev%u closed cleanly after "
-                      "consumes=no", dev);
+        /* media41 real-sound matrix, ONE image, explicit-play
+         * only, bounded (~5 s worst), judged by hw_ptr/avail
+         * consumption. No HAL, no pcm_writei, no panic path.
+         * media40 baseline (dev0 DL1 thresh4096 FE-then-BE)
+         * consumes=no, backend link=-1 EBADFD, BE start EPIPE.
+         * Variants: BE start before FE commit; FE manual start
+         * then BE; start_threshold 1 / 1024 (auto-start);
+         * dev sweep (other Playback FEs); DL12 route last
+         * (changes interconnects, not restored if silent --
+         * next play's baseline reapplies DL1 once). Route
+         * reapply now writes only changed controls, so repeat
+         * attempts do not pop the amp. */
+        struct variant { const char *name; unsigned dev;
+                         unsigned thresh; int order; int dl;
+                         int wait_ms; };
+        struct variant vars[12];
+        int nv = 0;
+        vars[nv++] = (struct variant){"baseline", dev, 4096, 0, 1, 500};
+        vars[nv++] = (struct variant){"be-first", dev, 4096, 1, 1, 500};
+        vars[nv++] = (struct variant){"fe-manual", dev, 4096, 2, 1, 500};
+        vars[nv++] = (struct variant){"thresh1", dev, 1, 0, 1, 500};
+        vars[nv++] = (struct variant){"thresh1024", dev, 1024, 0, 1, 500};
+        if (!force) {
+            unsigned devs[16];
+            int nd = playback_devs(card, devs, 16);
+            int added = 0;
+            for (int i = 0; i < nd && added < 4; i++) {
+                if (devs[i] == dev) continue;
+                vars[nv] = (struct variant){"dev-sweep", devs[i],
+                                            4096, 0, 1, 400};
+                nv++; added++;
             }
-        } else {
-            logf_("play: AFE dev%u open failed", dev);
         }
+        vars[nv++] = (struct variant){"dl12", dev, 4096, 0, 12, 500};
+        for (int vi = 0; vi < nv && !opened && !g_play_stop; vi++) {
+            g_route_dl = vars[vi].dl;
+            logf_("MATRIX variant=%s dev%u thresh=%u order=%d dl=%d",
+                  vars[vi].name, vars[vi].dev, vars[vi].thresh,
+                  vars[vi].order, vars[vi].dl);
+            if (mmap_out_open_ex(&out, card, vars[vi].dev, 48000, 2,
+                                 vars[vi].thresh,
+                                 vars[vi].order) != 0) {
+                logf_("MATRIX variant=%s dev%u VERDICT consumes=no "
+                      "(open failed)", vars[vi].name, vars[vi].dev);
+                continue;
+            }
+            route_reapply();
+            if (mmap_out_consumes(&out, vars[vi].wait_ms)) {
+                opened = 1;
+                logf_("MATRIX variant=%s dev%u VERDICT consumes=yes "
+                      "-- real audio through mmap ring",
+                      vars[vi].name, vars[vi].dev);
+            } else {
+                logf_("MATRIX variant=%s dev%u VERDICT consumes=no",
+                      vars[vi].name, vars[vi].dev);
+                mmap_out_close(&out, 0);
+            }
+        }
+        if (!opened)
+            logf_("MATRIX all %d variants consumes=no -- silent "
+                  "paced fallback (no HAL/writei/panic)", nv);
     }
     if (g_play_stop) { decoder_close(&d); return 0; }
 
