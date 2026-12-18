@@ -1,4 +1,15 @@
-/* media40: PANIC ROOT PROVEN from ramoops
+/* media42: media41 MATRIX all 10 variants consumes=no (asmoday log;
+ * recovery log only carries boot probe, player logs go to asmoday).
+ * ADSP firmware load rejected: no firmware file in vendor, LK is
+ * loader, DT load/sysram injection would run unloaded TCM.
+ * Compress offload rejected for now: compr node is DSP offload
+ * on MTK and risks same ADSP IPI panic. Kernel NULL guard in
+ * audio_ipi_dma_msg_read would only mask panic, not create ADSP
+ * processing/clock. Safest: pure-AFE matrix2 (no-backend,
+ * backend-open-only, ADDA-only, I2S3-only, 44.1k, period sizes)
+ * + relevant mixer ctl inventory. No HAL/compress/writei/beep.
+ *
+ * media40: PANIC ROOT PROVEN from ramoops
  * (console-ramoops_2_1moi.bin): music play -> HAL open/write
  * -> audio_ipi_init_dsp_hifi3 with g_dma[2] NULL, adsp feature
  * not in core_set, dsp_id invalid; reader thread ->
@@ -2318,6 +2329,9 @@ static int ctl_set_zero(struct mixer_ctl *ctl) {
  * mixer_paths speaker paths can enable dsp_* processing --
  * both can power DAPM widgets that expect a loaded ADSP. */
 static int g_route_dl = 1; /* media41: 1 or 12 (matrix variant) */
+static int g_route_mode = 0; /* media42: 0 both, 1 ADDA only, 2 I2S3 only */
+static int g_backend_mode = 0; /* media42: 0 open+prepare, 1 none, 2 open only */
+static unsigned g_period_size = 1024; /* media42 matrix */
 static void afe_dsp_off_and_narrow(struct mixer *mx) {
     unsigned n = mixer_get_num_ctls(mx);
     int dsp_off = 0, dsp_present = 0, cleared = 0, kept = 0;
@@ -2343,8 +2357,8 @@ static void afe_dsp_off_and_narrow(struct mixer *mx) {
         }
         if (!strchr(name, ' ')) continue; /* not an interconnect */
         int keep =
-            !strncasecmp(name, "I2S3_CH", 7) ||
-            !strncasecmp(name, "ADDA_DL_CH", 10);
+            (g_route_mode != 1 && !strncasecmp(name, "I2S3_CH", 7)) ||
+            (g_route_mode != 2 && !strncasecmp(name, "ADDA_DL_CH", 10));
         int dl1_src = name_has(name, g_route_dl == 12 ? " DL12_CH" : " DL1_CH");
         if (keep && dl1_src) { kept++; continue; }
         if (!dl1_src && !keep) continue;
@@ -2383,6 +2397,8 @@ static void apply_speaker_route(struct mixer *mx) {
      * the two wanted DL1 paths. */
     afe_dsp_off_and_narrow(mx);
     for (int i = 0; spk[i].n; i++) {
+        if (g_route_mode == 1 && !strncasecmp(spk[i].n, "I2S3_CH", 7)) continue;
+        if (g_route_mode == 2 && !strncasecmp(spk[i].n, "ADDA_DL_CH", 10)) continue;
         struct mixer_ctl *c = mixer_get_ctl_by_name(mx, spk[i].n);
         if (!c) { logf_("speaker ctl '%s' ABSENT", spk[i].n); continue; }
         /* media41: skip controls already at target. Re-writing
@@ -2532,6 +2548,27 @@ static void mixer_dump_and_route(void) {
          * ADSP (the media38/39 panic root). */
         apply_speaker_route(mx);
     }
+    /* media42: relevant ctl inventory (names+values only) so the
+     * next log shows AFE clock/power controls we may be missing.
+     * Bounded, explicit-play/boot probe only, no writes here. */
+    {
+        static const char *const needles[] = {
+            "clock", "power", "afe", "adda", "i2s", "dl1", "dl12",
+            "dsp_", "smartpa", "mi2s", "hpl", "hpr", "mono", NULL};
+        int shown = 0;
+        for (unsigned i = 0; i < n && shown < 140; i++) {
+            struct mixer_ctl *ctl = mixer_get_ctl(mx, i);
+            if (!ctl) continue;
+            const char *name = mixer_ctl_get_name(ctl);
+            if (!name || !contains_any(name, needles)) continue;
+            logf_("mixer42 ctl[%u] '%s' type=%s val=%d", i, name,
+                  mixer_ctl_get_type_string(ctl),
+                  mixer_ctl_get_num_values(ctl) ?
+                      mixer_ctl_get_value(ctl, 0) : -1);
+            shown++;
+        }
+        logf_("mixer42 inventory shown=%d of %u ctls", shown, n);
+    }
     mixer_close(mx);
     logf_("mixer route writes ok=%d (route=%d)", g_route_set, route);
 }
@@ -2599,7 +2636,7 @@ static void mmap_out_start(struct mmap_out *o) {
           src, pcm_get_error(o->pcm), o->linked);
     if (src == 0 || src == -EBADFD || errno == EBADFD)
         o->started = 1;
-    if (o->backend && !o->backend_started) {
+    if (o->backend && !o->backend_started && g_backend_mode != 2) {
         if (o->linked && o->started) {
             o->backend_started = 1; /* started with the FE */
         } else {
@@ -2620,7 +2657,7 @@ static int mmap_out_open_ex(struct mmap_out *o, int card, unsigned dev,
     struct pcm_config cfg = {0};
     cfg.channels = channels;
     cfg.rate = rate;
-    cfg.period_size = 1024;
+    cfg.period_size = g_period_size ? g_period_size : 1024;
     cfg.period_count = 4;
     cfg.format = PCM_FORMAT_S16_LE;
     /* media35: full-ring start_threshold (the MTK HAL deep-buffer
@@ -2628,8 +2665,8 @@ static int mmap_out_open_ex(struct mmap_out *o, int card, unsigned dev,
      * before the backend is linked/ready; mmap_out_start() then
      * starts FE+BE explicitly after the first full commit. */
     cfg.start_threshold = start_threshold ? start_threshold : 4096;
-    cfg.stop_threshold = 4096;
-    cfg.avail_min = 1024;
+    cfg.stop_threshold = cfg.period_size * cfg.period_count;
+    cfg.avail_min = cfg.period_size;
     memset(o, 0, sizeof(*o));
     o->start_threshold = cfg.start_threshold;
     o->start_order = start_order;
@@ -2652,14 +2689,16 @@ static int mmap_out_open_ex(struct mmap_out *o, int card, unsigned dev,
                 bdev = dv;
         }
         if (f) fclose(f);
-        if (bdev >= 0 && (unsigned)bdev != dev) {
+        if (g_backend_mode == 1) {
+            logf_("backend hostless SKIPPED (media42 no-backend variant)");
+        } else if (bdev >= 0 && (unsigned)bdev != dev) {
             struct pcm_config bcfg = cfg;
             o->backend = pcm_open((unsigned)card, (unsigned)bdev,
                                   PCM_OUT, &bcfg);
             if (o->backend && pcm_is_ready(o->backend)) {
                 o->backend_dev = bdev;
                 errno = 0;
-                int prc = pcm_prepare(o->backend);
+                int prc = g_backend_mode == 2 ? 0 : pcm_prepare(o->backend);
                 int perr = errno;
                 logf_("backend hostless dev%d opened+prepared "
                       "BEFORE fe dev%u prepare=%d (errno=%d %s) "
@@ -2694,7 +2733,7 @@ static int mmap_out_open_ex(struct mmap_out *o, int card, unsigned dev,
     logf_("pcm_open mmap card%d dev%u %uHz %uch READY "
           "(backend dev%d already open+prepared)", card, dev,
           rate, channels, o->backend_dev);
-    if (o->backend) {
+    if (o->backend && g_backend_mode != 2) {
         errno = 0;
         int lrc = pcm_link(o->pcm, o->backend);
         int lerr = errno;
@@ -4914,54 +4953,56 @@ static int play_file(const char *path, unsigned start_sec,
          * next play's baseline reapplies DL1 once). Route
          * reapply now writes only changed controls, so repeat
          * attempts do not pop the amp. */
+        /* media42 matrix2: media41 all-no with backend always
+         * open+prepared+link-failed. Test whether backend itself
+         * poisons DAPM, single-sink routes, rate/period shapes.
+         * Still pure AFE: no HAL, no compress (DSP offload),
+         * no ADSP firmware/DT injection, no pcm_writei. */
         struct variant { const char *name; unsigned dev;
                          unsigned thresh; int order; int dl;
-                         int wait_ms; };
+                         int wait_ms; int backend; int route_mode;
+                         unsigned rate; unsigned period; };
         struct variant vars[12];
         int nv = 0;
-        vars[nv++] = (struct variant){"baseline", dev, 4096, 0, 1, 500};
-        vars[nv++] = (struct variant){"be-first", dev, 4096, 1, 1, 500};
-        vars[nv++] = (struct variant){"fe-manual", dev, 4096, 2, 1, 500};
-        vars[nv++] = (struct variant){"thresh1", dev, 1, 0, 1, 500};
-        vars[nv++] = (struct variant){"thresh1024", dev, 1024, 0, 1, 500};
-        if (!force) {
-            unsigned devs[16];
-            int nd = playback_devs(card, devs, 16);
-            int added = 0;
-            for (int i = 0; i < nd && added < 4; i++) {
-                if (devs[i] == dev) continue;
-                vars[nv] = (struct variant){"dev-sweep", devs[i],
-                                            4096, 0, 1, 400};
-                nv++; added++;
-            }
-        }
-        vars[nv++] = (struct variant){"dl12", dev, 4096, 0, 12, 500};
+        vars[nv++] = (struct variant){"no-backend", dev, 4096, 0, 1, 600, 1, 0, 48000, 1024};
+        vars[nv++] = (struct variant){"be-open-only", dev, 4096, 0, 1, 600, 2, 0, 48000, 1024};
+        vars[nv++] = (struct variant){"adda-only", dev, 4096, 0, 1, 600, 1, 1, 48000, 1024};
+        vars[nv++] = (struct variant){"i2s3-only", dev, 4096, 0, 1, 600, 1, 2, 48000, 1024};
+        vars[nv++] = (struct variant){"rate44100", dev, 4096, 0, 1, 600, 1, 0, 44100, 1024};
+        vars[nv++] = (struct variant){"period256", dev, 1024, 0, 1, 600, 1, 0, 48000, 256};
+        vars[nv++] = (struct variant){"period4096", dev, 4096, 0, 1, 600, 1, 0, 48000, 4096};
+        vars[nv++] = (struct variant){"dl12-nobe", dev, 4096, 0, 12, 600, 1, 0, 48000, 1024};
         for (int vi = 0; vi < nv && !opened && !g_play_stop; vi++) {
             g_route_dl = vars[vi].dl;
-            logf_("MATRIX variant=%s dev%u thresh=%u order=%d dl=%d",
+            g_backend_mode = vars[vi].backend;
+            g_route_mode = vars[vi].route_mode;
+            g_period_size = vars[vi].period;
+            logf_("MATRIX42 variant=%s dev%u thresh=%u order=%d dl=%d "
+                  "backend=%d route_mode=%d rate=%u period=%u",
                   vars[vi].name, vars[vi].dev, vars[vi].thresh,
-                  vars[vi].order, vars[vi].dl);
-            if (mmap_out_open_ex(&out, card, vars[vi].dev, 48000, 2,
+                  vars[vi].order, vars[vi].dl, vars[vi].backend,
+                  vars[vi].route_mode, vars[vi].rate, vars[vi].period);
+            if (mmap_out_open_ex(&out, card, vars[vi].dev, vars[vi].rate, 2,
                                  vars[vi].thresh,
                                  vars[vi].order) != 0) {
-                logf_("MATRIX variant=%s dev%u VERDICT consumes=no "
+                logf_("MATRIX42 variant=%s dev%u VERDICT consumes=no "
                       "(open failed)", vars[vi].name, vars[vi].dev);
                 continue;
             }
             route_reapply();
             if (mmap_out_consumes(&out, vars[vi].wait_ms)) {
                 opened = 1;
-                logf_("MATRIX variant=%s dev%u VERDICT consumes=yes "
+                logf_("MATRIX42 variant=%s dev%u VERDICT consumes=yes "
                       "-- real audio through mmap ring",
                       vars[vi].name, vars[vi].dev);
             } else {
-                logf_("MATRIX variant=%s dev%u VERDICT consumes=no",
+                logf_("MATRIX42 variant=%s dev%u VERDICT consumes=no",
                       vars[vi].name, vars[vi].dev);
                 mmap_out_close(&out, 0);
             }
         }
         if (!opened)
-            logf_("MATRIX all %d variants consumes=no -- silent "
+            logf_("MATRIX42 all %d variants consumes=no -- silent "
                   "paced fallback (no HAL/writei/panic)", nv);
     }
     if (g_play_stop) { decoder_close(&d); return 0; }
@@ -4969,7 +5010,7 @@ static int play_file(const char *path, unsigned start_sec,
     if (opened) {
         struct mmap_writer mw = { &out, out.frames_written };
         struct play_writer pw = { &mw, mmap_writer_write,
-                                  mmap_progress_frames, NULL, 48000 };
+                                  mmap_progress_frames, NULL, out.rate };
         int rc = play_stream_loop(&d, &pw, start_sec, &dur_sec);
         unsigned long long played = mmap_progress_frames(&mw);
         mmap_out_close(&out, rc == 0);
