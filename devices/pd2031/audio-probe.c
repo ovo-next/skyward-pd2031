@@ -1,4 +1,26 @@
-/* media37: feed samples through the HAL stream write() itself.
+/* media38: media37's hal-play never wrote -- its directory scan
+ * took the FIRST audio.primary.*.so readdir returned, which was
+ * audio.primary.default.so, the AOSP stub (supported_devices=0,
+ * open_output_stream rc=0 but out=NULL frame_count=0), and
+ * treated that as verdict failure instead of trying
+ * audio.primary.mt6853.so sitting beside it. Candidates are now
+ * ranked ro.hardware > mt6853 > other > default-last, each is
+ * validated (supported_devices!=0, out!=NULL, frame_count>0,
+ * write!=NULL) and a stub/invalid candidate falls through to
+ * the next. The legacy direct-dlopen path is primary: the HIDL
+ * service (32-bit, dies on missing
+ * android.hardware.bluetooth.audio@2.0.so) is only a retry
+ * aid, its library search now walks the mounted partitions
+ * (vendor/odm/system_ext/product/system/apex, lib subdirs) and
+ * extends LD_LIBRARY_PATH with wherever the missing libs are
+ * actually found, and audioserver is spawned only if that
+ * service stays alive (a stray audioserver waiting forever for
+ * IDevicesFactory is killed). Browser audio stays disabled:
+ * the bundle tinyalsasink calls pcm_writei directly and there
+ * is no env-only way to redirect WebKit PCM into this helper
+ * without rebuilding the bundle sink. No boot beep.
+ *
+ * media37: feed samples through the HAL stream write() itself.
  * media36 held the legacy audio.primary stream open but never
  * wrote to it, and ovo's test still sat at 0:00: an open-but-
  * unwritten HAL stream leaves the AFE clock gated (the PCM only
@@ -2847,49 +2869,179 @@ static void tfa_bind_retry(void) {
  * pcm_writei) stays disabled: that is OUR direct pcm_writei,
  * which remains banned. */
 
-static void hal_libpath(int elf_class, char *out, size_t sz) {
+/* media38: locate a library by walking the mounted partitions,
+ * not just the handful of lib dirs media36 guessed. The HIDL
+ * service died on android.hardware.bluetooth.audio@2.0.so and
+ * android.hardware.audio@5.0-impl.so was on no guessed path;
+ * if they live under system_ext/odm/vendor subdirs this finds
+ * them and hal_libpath adds their dirs. Descent is pruned to
+ * partition/lib-shaped dirs so the walk stays bounded. */
+static int hal_descend_ok(const char *root, int depth,
+                          const char *name) {
+    if (name[0] == '.') return 0;
+    if (depth == 0) return 1; /* partition segment / apex module */
+    if (strstr(name, "lib") || !strcmp(name, "hw")) return 1;
+    static const char *const segs[] = {
+        "system", "system_ext", "vendor", "odm", "product", NULL
+    };
+    for (int i = 0; segs[i]; i++)
+        if (!strcmp(name, segs[i])) return 1;
+    (void)root;
+    return 0;
+}
+static int hal_find_lib_in(const char *dir, const char *root,
+                           const char *name, int cls_want,
+                           int depth, int *budget,
+                           char *out, size_t out_sz) {
+    if (depth > 5 || *budget <= 0) return 0;
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    struct dirent *e;
+    int found = 0;
+    while (!found && (e = readdir(d)) != NULL) {
+        if (--*budget <= 0) break;
+        if (e->d_name[0] == '.') continue;
+        char p[1024];
+        snprintf(p, sizeof(p), "%s/%s", dir, e->d_name);
+        struct stat st;
+        if (stat(p, &st) != 0) continue;
+        if (S_ISREG(st.st_mode) && !strcmp(e->d_name, name)) {
+            int cls = elf_class(p, NULL);
+            if (cls == cls_want || cls == 0) {
+                snprintf(out, out_sz, "%s", p);
+                found = 1;
+            }
+        } else if (S_ISDIR(st.st_mode) &&
+                   hal_descend_ok(root, depth, e->d_name)) {
+            found = hal_find_lib_in(p, root, name, cls_want,
+                                    depth + 1, budget, out, out_sz);
+        }
+    }
+    closedir(d);
+    return found;
+}
+/* Cached per (name, class): the walk is the expensive part and
+ * spawn/inventory/libpath all ask for the same libs. */
+static int hal_find_lib(const char *name, int cls_want,
+                        char *out, size_t out_sz) {
+    static struct { char name[96]; int cls; char path[1024]; }
+        cache[24];
+    static int cache_n;
+    for (int i = 0; i < cache_n; i++)
+        if (cache[i].cls == cls_want &&
+            !strcmp(cache[i].name, name)) {
+            snprintf(out, out_sz, "%s", cache[i].path);
+            return out[0] != 0;
+        }
+    static const char *const roots[] = {
+        "/vendor", "/odm", "/system_ext", "/product",
+        "/mnt/system", "/mnt/vendor", "/mnt/odm", "/mnt/product",
+        "/mnt/system_ext", "/apex", "/system", NULL
+    };
+    out[0] = 0;
+    int budget = 60000;
+    for (int i = 0; roots[i] && !out[0]; i++)
+        hal_find_lib_in(roots[i], roots[i], name, cls_want, 0,
+                        &budget, out, out_sz);
+    if (cache_n < 24) {
+        snprintf(cache[cache_n].name, sizeof(cache[cache_n].name),
+                 "%s", name);
+        cache[cache_n].cls = cls_want;
+        snprintf(cache[cache_n].path, sizeof(cache[cache_n].path),
+                 "%s", out);
+        cache_n++;
+    }
+    return out[0] != 0;
+}
+
+static void libpath_add(char *out, size_t sz, const char *dir) {
+    if (!dir[0]) return;
+    struct stat st;
+    if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) return;
+    /* Dedup: ":dir:" must not already appear. */
+    char probe[1088];
+    snprintf(probe, sizeof(probe), ":%s:", dir);
+    char wrapped[4224];
+    snprintf(wrapped, sizeof(wrapped), ":%s:", out);
+    if (strstr(wrapped, probe)) return;
+    if (strlen(out) + strlen(dir) + 2 >= sz) return;
+    if (out[0]) strcat(out, ":");
+    strcat(out, dir);
+}
+
+static void hal_libpath(int cls_want, char *out, size_t sz) {
     static const char *const dirs64[] = {
-        "/vendor/lib64/hw", "/vendor/lib64",
-        "/mnt/system/system/lib64", "/mnt/system/system_ext/lib64",
-        "/system_ext/lib64", "/mnt/product/lib64", "/product/lib64",
-        "/odm/lib64", "/system/lib64", NULL
+        "/vendor/lib64/hw", "/vendor/lib64", "/odm/lib64/hw",
+        "/odm/lib64", "/system_ext/lib64/hw", "/system_ext/lib64",
+        "/product/lib64/hw", "/product/lib64",
+        "/mnt/system/system/lib64/hw", "/mnt/system/system/lib64",
+        "/mnt/system/system_ext/lib64", "/mnt/vendor/lib64/hw",
+        "/mnt/vendor/lib64", "/mnt/odm/lib64", "/mnt/product/lib64",
+        "/system/lib64", NULL
     };
     static const char *const dirs32[] = {
-        "/vendor/lib/hw", "/vendor/lib",
-        "/mnt/system/system/lib", "/mnt/system/system_ext/lib",
-        "/system_ext/lib", "/mnt/product/lib", "/product/lib",
-        "/odm/lib", "/system/lib", NULL
+        "/vendor/lib/hw", "/vendor/lib", "/odm/lib/hw", "/odm/lib",
+        "/system_ext/lib/hw", "/system_ext/lib",
+        "/product/lib/hw", "/product/lib",
+        "/mnt/system/system/lib/hw", "/mnt/system/system/lib",
+        "/mnt/system/system_ext/lib", "/mnt/vendor/lib/hw",
+        "/mnt/vendor/lib", "/mnt/odm/lib", "/mnt/product/lib",
+        "/system/lib", NULL
     };
-    const char *const *dirs = elf_class == 1 ? dirs32 : dirs64;
+    const char *const *dirs = cls_want == 1 ? dirs32 : dirs64;
     out[0] = 0;
     for (int i = 0; dirs[i]; i++) {
-        struct stat st;
-        if (stat(dirs[i], &st) != 0 || !S_ISDIR(st.st_mode)) continue;
-        if (out[0]) strncat(out, ":", sz - strlen(out) - 1);
-        strncat(out, dirs[i], sz - strlen(out) - 1);
+        libpath_add(out, sz, dirs[i]);
+        /* One level of vendor/system lib subdirs (egl, hw kin,
+         * mediatek subdirs): where HIDL impls like to hide. */
+        DIR *d = opendir(dirs[i]);
+        if (!d) continue;
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL) {
+            if (e->d_name[0] == '.') continue;
+            char p[1024];
+            snprintf(p, sizeof(p), "%s/%s", dirs[i], e->d_name);
+            libpath_add(out, sz, p);
+        }
+        closedir(d);
     }
-    /* APEX bundles the runtime mounted (vndk, runtime): their
-     * lib dirs hold libfmq/libbinder kin for some builds. */
-    ap_dir *d = ap_opendir("/apex");
+    /* APEX bundles the runtime mounted (vndk, runtime). */
+    DIR *d = opendir("/apex");
     if (d) {
         struct dirent *e;
-        while ((e = ap_readdir(d)) != NULL) {
+        while ((e = readdir(d)) != NULL) {
             if (e->d_name[0] == '.') continue;
             char p[512];
             snprintf(p, sizeof(p), "/apex/%s/%s", e->d_name,
-                     elf_class == 1 ? "lib" : "lib64");
-            struct stat st;
-            if (stat(p, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
-            if (out[0]) strncat(out, ":", sz - strlen(out) - 1);
-            strncat(out, p, sz - strlen(out) - 1);
+                     cls_want == 1 ? "lib" : "lib64");
+            libpath_add(out, sz, p);
         }
-        ap_closedir(d);
+        closedir(d);
+    }
+    /* Wherever the libs the HAL chain was seen to miss actually
+     * live on this device, their dirs join the path. */
+    static const char *const key_libs[] = {
+        "android.hardware.bluetooth.audio@2.0.so",
+        "android.hardware.audio@5.0-impl.so",
+        "libaudioutils.so", "libfmq.so", NULL
+    };
+    for (int i = 0; key_libs[i]; i++) {
+        char found[1024];
+        if (hal_find_lib(key_libs[i], cls_want, found,
+                         sizeof(found))) {
+            char *slash = strrchr(found, '/');
+            if (slash && slash != found) {
+                *slash = 0;
+                libpath_add(out, sz, found);
+            }
+        }
     }
 }
 
 /* Where the libraries the HAL chain was seen to miss actually
- * live, so a link failure names its missing piece. */
-static void hal_lib_inventory(int elf_class) {
+ * live, so a link failure names its missing piece. media38
+ * searches the whole mounted-partition tree, not the libpath. */
+static void hal_lib_inventory(int cls_want) {
     static const char *const want[] = {
         "libaudioutils.so", "libfmq.so",
         "android.hardware.bluetooth.audio@2.0.so",
@@ -2899,24 +3051,17 @@ static void hal_lib_inventory(int elf_class) {
         NULL
     };
     char path[4096];
-    hal_libpath(elf_class, path, sizeof(path));
-    logf_("hal libpath elf_class=%d %s", elf_class, path);
+    hal_libpath(cls_want, path, sizeof(path));
+    logf_("hal libpath elf_class=%d %s", cls_want, path);
     for (int w = 0; want[w]; w++) {
-        char copy[4096];
-        snprintf(copy, sizeof(copy), "%s", path);
-        int found = 0;
-        for (char *dir = strtok(copy, ":"); dir && !found;
-             dir = strtok(NULL, ":")) {
-            char p[1024];
-            snprintf(p, sizeof(p), "%s/%s", dir, want[w]);
-            if (exists_path(p)) {
-                logf_("hal lib %s at %s", want[w], p);
-                found = 1;
-            }
-        }
-        if (!found)
-            logf_("hal lib %s NOT FOUND on libpath (elf_class=%d)",
-                  want[w], elf_class);
+        char found[1024];
+        if (hal_find_lib(want[w], cls_want, found, sizeof(found)))
+            logf_("hal lib %s at %s", want[w], found);
+        else
+            logf_("hal lib %s NOT FOUND anywhere under vendor/odm/"
+                  "system_ext/product/system/apex (elf_class=%d) -- "
+                  "absent on device, legacy dlopen must stand alone",
+                  want[w], cls_want);
     }
 }
 
@@ -2995,8 +3140,47 @@ static int spawn_audio_daemon(const char *label, const char *path,
 
 static int g_audioserver_alive = -1;
 
+/* media38: audioserver without a live HAL service waits forever
+ * for IDevicesFactory, burning CPU and spamming logcat (ovo's
+ * media37 logcat). Kill any stray one instead of leaving it. */
+static void kill_stray_audioserver(const char *why) {
+    DIR *d = opendir("/proc");
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+        int pid = atoi(e->d_name);
+        if (pid <= 1 || pid == (int)getpid()) continue;
+        char path[512], buf[512] = {0};
+        snprintf(path, sizeof(path), "/proc/%s/cmdline", e->d_name);
+        int fd = open(path, O_RDONLY);
+        if (fd < 0) continue;
+        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (n <= 0) continue;
+        const char *base = strrchr(buf, '/');
+        base = base ? base + 1 : buf;
+        if (!strcmp(base, "audioserver")) {
+            logf_("audioserver stray pid=%d killed (%s: no live HAL "
+                  "service, it would wait forever for "
+                  "IDevicesFactory)", pid, why);
+            kill(pid, SIGTERM);
+        }
+    }
+    closedir(d);
+    g_audioserver_alive = 0;
+}
+
 static void audioserver_spawn(void) {
-    if (g_audioserver_alive >= 0) return;
+    /* media38 gate: only after the HAL service is proven alive. */
+    if (!g_hal_alive) {
+        logf_("audioserver NOT spawned: HAL service not alive "
+              "(legacy dlopen is primary; audioserver alone just "
+              "waits for IDevicesFactory)");
+        kill_stray_audioserver("hal-service-dead");
+        return;
+    }
+    if (g_audioserver_alive > 0) return;
     static const char *const paths[] = {
         "/mnt/system/system/bin/audioserver",
         "/system/bin/audioserver", NULL
@@ -3005,6 +3189,8 @@ static void audioserver_spawn(void) {
         if (!exists_path(paths[i])) continue;
         g_audioserver_alive = spawn_audio_daemon(
             "audioserver", paths[i], "/tmp/audioserver.log");
+        if (!g_audioserver_alive)
+            kill_stray_audioserver("audioserver-spawn-failed");
         return;
     }
     logf_("audioserver: no binary at /mnt/system/system/bin or "
@@ -3120,42 +3306,84 @@ struct hal_opened {
     unsigned rate, buffer_bytes, latency_ms;
 };
 
-/* dlopen audio.primary, open device + speaker stream. `tag`
- * prefixes log lines ("hal-route" / "hal-play"); `phase`
- * receives a short failure name for the verdict line.
- * Returns 0 with *o filled, -1 on failure (nothing held). */
-static int hal_open_stream(const char *tag, struct hal_opened *o,
-                           char *phase, size_t phase_sz) {
-    memset(o, 0, sizeof(*o));
-    snprintf(phase, phase_sz, "open-start");
+/* media38 candidate ranking. media37 took the first
+ * audio.primary.*.so readdir returned -- the default stub --
+ * and never tried mt6853. Rank: audio.primary.<ro.hardware>
+ * first, then mt6853 (this device), then any other non-default,
+ * default last; alphabetical inside a rank. */
+struct hal_candidate { char path[1024]; char base[128]; int rank; };
+static int hal_candidate_cmp(const void *a, const void *b) {
+    const struct hal_candidate *x = a, *y = b;
+    if (x->rank != y->rank) return x->rank - y->rank;
+    return strcmp(x->base, y->base);
+}
+static int hal_collect_candidates(const char *tag,
+                                  struct hal_candidate *cand,
+                                  int max_cand) {
+    char hw[128] = {0};
+    typedef int (*prop_get_fn)(const char *, char *);
+    prop_get_fn get = (prop_get_fn)dlsym(RTLD_DEFAULT,
+                                         "__system_property_get");
+    if (get && exists_path("/dev/__properties__"))
+        get("ro.hardware", hw);
+    if (!hw[0]) snprintf(hw, sizeof(hw), "mt6853");
+    char want_hw[160];
+    snprintf(want_hw, sizeof(want_hw), "audio.primary.%s.so", hw);
+    logf_("%s candidates: ro.hardware=%s preferring %s, then "
+          "audio.primary.mt6853.so, default last", tag, hw, want_hw);
     static const char *const dirs[] = {
-        "/vendor/lib64/hw", "/vendor/lib/hw", NULL
+        "/vendor/lib64/hw", "/odm/lib64/hw",
+        "/system_ext/lib64/hw", "/product/lib64/hw",
+        "/mnt/vendor/lib64/hw", "/mnt/odm/lib64/hw",
+        "/mnt/system/system/lib64/hw", "/vendor/lib/hw", NULL
     };
-    char so[1024] = {0};
-    for (int di = 0; dirs[di] && !so[0]; di++) {
-        ap_dir *d = ap_opendir(dirs[di]);
+    int n = 0;
+    for (int di = 0; dirs[di]; di++) {
+        DIR *d = opendir(dirs[di]);
         if (!d) continue;
         struct dirent *e;
-        while ((e = ap_readdir(d)) != NULL) {
-            if (name_has(e->d_name, "audio.primary.") &&
-                strstr(e->d_name, ".so")) {
-                snprintf(so, sizeof(so), "%s/%s", dirs[di], e->d_name);
-                break;
-            }
+        while ((e = readdir(d)) != NULL) {
+            if (strncmp(e->d_name, "audio.primary.", 14) != 0)
+                continue;
+            size_t len = strlen(e->d_name);
+            if (len < 3 || strcmp(e->d_name + len - 3, ".so") != 0)
+                continue;
+            int dup = 0;
+            for (int i = 0; i < n; i++)
+                if (!strcmp(cand[i].base, e->d_name)) dup = 1;
+            if (dup || n >= max_cand) continue;
+            snprintf(cand[n].path, sizeof(cand[n].path), "%s/%s",
+                     dirs[di], e->d_name);
+            snprintf(cand[n].base, sizeof(cand[n].base), "%s",
+                     e->d_name);
+            cand[n].rank = !strcmp(e->d_name, want_hw) ? 0
+                : !strcmp(e->d_name, "audio.primary.mt6853.so") ? 1
+                : !strcmp(e->d_name, "audio.primary.default.so") ? 3
+                : 2;
+            n++;
         }
-        ap_closedir(d);
+        closedir(d);
     }
-    if (!so[0]) {
-        logf_("%s: no audio.primary.*.so in /vendor/lib64/hw", tag);
-        snprintf(phase, phase_sz, "failed no-audio.primary");
-        return -1;
-    }
+    qsort(cand, n, sizeof(*cand), hal_candidate_cmp);
+    for (int i = 0; i < n; i++)
+        logf_("%s candidate[%d] rank=%d %s", tag, i, cand[i].rank,
+              cand[i].path);
+    return n;
+}
+
+/* Try one candidate end to end. Returns 0 with *o filled, -1
+ * where this candidate is a stub/invalid and the next should
+ * be tried (phase names why). */
+static int hal_try_candidate(const char *tag, const char *so,
+                             struct hal_opened *o,
+                             char *phase, size_t phase_sz) {
+    memset(o, 0, sizeof(*o));
     dlerror();
     void *h = dlopen(so, RTLD_NOW | RTLD_LOCAL);
     logf_("%s dlopen %s -> %p %s", tag, so, h,
           h ? "" : (dlerror() ?: "?"));
     if (!h) {
-        snprintf(phase, phase_sz, "failed dlopen");
+        snprintf(phase, phase_sz, "failed dlopen %s", so);
         return -1;
     }
     struct hal_hw_module *mod =
@@ -3164,19 +3392,29 @@ static int hal_open_stream(const char *tag, struct hal_opened *o,
           mod ? mod->id : "?", mod ? mod->name : "?",
           mod ? mod->module_api_version : 0);
     if (!mod || !mod->methods || !mod->methods->open) {
-        snprintf(phase, phase_sz, "failed no-HMI-open");
+        snprintf(phase, phase_sz, "failed no-HMI-open %s", so);
         return -1;
     }
     int rc = mod->methods->open(mod, "audio_hw_if", &o->raw);
     logf_("%s module open audio_hw_if rc=%d dev=%p", tag, rc,
           (void *)o->raw);
     if (rc != 0 || !o->raw) {
-        snprintf(phase, phase_sz, "failed module-open");
+        snprintf(phase, phase_sz, "failed module-open %s", so);
         return -1;
     }
     o->dev = (struct hal_audio_hw_device *)o->raw;
     logf_("%s dev version=0x%x supported_devices=0x%x", tag,
           o->raw->version, o->dev->supported_devices);
+    if (o->dev->supported_devices == 0) {
+        /* The AOSP default stub: opens fine, drives nothing.
+         * media37 stopped here; fall through to the real HAL. */
+        logf_("%s %s is a stub (supported_devices=0) -- trying "
+              "next candidate", tag, so);
+        snprintf(phase, phase_sz, "stub supported_devices=0 %s", so);
+        if (o->raw->close) o->raw->close(o->raw);
+        memset(o, 0, sizeof(*o));
+        return -1;
+    }
     if (o->dev->init_check)
         logf_("%s init_check rc=%d", tag, o->dev->init_check(o->dev));
     if (o->dev->set_mode)
@@ -3197,10 +3435,18 @@ static int hal_open_stream(const char *tag, struct hal_opened *o,
           "out=%p cfg.rate=%u mask=0x%x fmt=%d frame_count=%u",
           tag, rc, (void *)o->out, cfg.sample_rate, cfg.channel_mask,
           cfg.format, cfg.frame_count);
-    if (rc != 0 || !o->out) {
-        snprintf(phase, phase_sz, "failed open-output-stream");
+    if (rc != 0 || !o->out || cfg.frame_count == 0 ||
+        !o->out->write) {
+        logf_("%s %s stream invalid (rc=%d out=%p frame_count=%u "
+              "write=%p) -- trying next candidate", tag, so, rc,
+              (void *)o->out, cfg.frame_count,
+              o->out ? (void *)o->out->write : NULL);
+        snprintf(phase, phase_sz,
+                 "failed open-output-stream %s", so);
+        if (o->out && o->dev->close_output_stream)
+            o->dev->close_output_stream(o->dev, o->out);
         if (o->raw->close) o->raw->close(o->raw);
-        o->raw = NULL; o->dev = NULL;
+        memset(o, 0, sizeof(*o));
         return -1;
     }
     if (o->dev->set_parameters)
@@ -3219,9 +3465,9 @@ static int hal_open_stream(const char *tag, struct hal_opened *o,
         ? (unsigned)o->out->common.get_buffer_size(o->out) : 0;
     o->latency_ms = o->out->get_latency
         ? o->out->get_latency(o->out) : 0;
-    logf_("%s stream rate=%u channels=0x%x buffer=%u latency=%ums "
-          "device=0x%x write=%p get_presentation_position=%p",
-          tag, o->rate,
+    logf_("%s stream OPEN via %s rate=%u channels=0x%x buffer=%u "
+          "latency=%ums device=0x%x write=%p "
+          "get_presentation_position=%p", tag, so, o->rate,
           o->out->common.get_channels
               ? o->out->common.get_channels(o->out) : 0,
           o->buffer_bytes, o->latency_ms,
@@ -3229,8 +3475,33 @@ static int hal_open_stream(const char *tag, struct hal_opened *o,
               ? o->out->common.get_device(o->out) : 0,
           (void *)o->out->write,
           (void *)o->out->get_presentation_position);
-    snprintf(phase, phase_sz, "stream-open");
+    snprintf(phase, phase_sz, "stream-open %s", so);
     return 0;
+}
+
+/* dlopen audio.primary candidates in ranked order, open device
+ * + speaker stream on the first that validates. `tag` prefixes
+ * log lines ("hal-route" / "hal-play"); `phase` receives a
+ * short failure name for the verdict line. Returns 0 with *o
+ * filled, -1 where every candidate failed (nothing held). */
+static int hal_open_stream(const char *tag, struct hal_opened *o,
+                           char *phase, size_t phase_sz) {
+    memset(o, 0, sizeof(*o));
+    snprintf(phase, phase_sz, "open-start");
+    struct hal_candidate cand[16];
+    int n = hal_collect_candidates(tag, cand, 16);
+    if (n == 0) {
+        logf_("%s: no audio.primary.*.so in any hw lib dir", tag);
+        snprintf(phase, phase_sz, "failed no-audio.primary");
+        return -1;
+    }
+    for (int i = 0; i < n; i++)
+        if (hal_try_candidate(tag, cand[i].path, o, phase,
+                              phase_sz) == 0)
+            return 0;
+    logf_("%s VERDICT all %d audio.primary candidates failed "
+          "(last: %s)", tag, n, phase);
+    return -1;
 }
 
 static void hal_close_stream(const char *tag, struct hal_opened *o) {
@@ -3705,40 +3976,31 @@ static void hal_dlopen_child(void) {
 }
 
 static void hal_dlopen_mode(void) {
-    /* Trimmed vs media8: only the primary HAL + HIDL impl are
-     * decisive, and the log budget is needed for kernel evidence. */
-    static const char *const want[] = {
-        "audio.primary.", "android.hardware.audio@5.0-impl", NULL
-    };
-    static const char *const dirs[] = {
-        "/vendor/lib64/hw", "/vendor/lib/hw", NULL
-    };
-    for (int di = 0; dirs[di]; di++) {
-        ap_dir *d = ap_opendir(dirs[di]);
-        if (!d) continue;
-        struct dirent *e; int tried = 0;
-        while ((e = ap_readdir(d)) != NULL && tried < 6) {
-            if (!strstr(e->d_name, ".so")) continue;
-            if (!contains_any(e->d_name, want)) continue;
-            char path[1024];
-            snprintf(path, sizeof(path), "%s/%s", dirs[di], e->d_name);
-            int machine = 0;
-            int cls = elf_class(path, &machine);
-            dlerror();
-            void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-            logf_("hal dlopen %s elf_class=%d machine=%d -> %p %s",
-                  path, cls, machine, h, h ? "" : (dlerror() ?: "?"));
-            tried++;
-            if (!h) continue;
-            static const char *const syms[] = {
-                "HIDL_FETCH_IDevicesFactory", "HIDL_FETCH_IDevice",
-                "HMI", NULL
-            };
-            for (int s = 0; syms[s]; s++)
-                logf_("hal sym %s %s = %p", e->d_name, syms[s],
-                      dlsym(h, syms[s]));
-        }
-        ap_closedir(d);
+    /* media38: same ranked candidate order as hal-play, so the
+     * boot probe reports mt6853 first, not the default stub;
+     * plus the HIDL impl wherever the partition walk finds it. */
+    struct hal_candidate cand[16];
+    int n = hal_collect_candidates("hal-dlopen", cand, 16);
+    char impl[1024];
+    int have_impl = hal_find_lib(
+        "android.hardware.audio@5.0-impl.so", 2, impl, sizeof(impl));
+    logf_("hal-dlopen impl %s", have_impl ? impl : "NOT FOUND");
+    for (int i = 0; i < n + (have_impl ? 1 : 0); i++) {
+        const char *path = i < n ? cand[i].path : impl;
+        int machine = 0;
+        int cls = elf_class(path, &machine);
+        dlerror();
+        void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+        logf_("hal dlopen %s elf_class=%d machine=%d -> %p %s",
+              path, cls, machine, h, h ? "" : (dlerror() ?: "?"));
+        if (!h) continue;
+        static const char *const syms[] = {
+            "HIDL_FETCH_IDevicesFactory", "HIDL_FETCH_IDevice",
+            "HMI", NULL
+        };
+        for (int s2 = 0; syms[s2]; s2++)
+            logf_("hal sym %s %s = %p", path, syms[s2],
+                  dlsym(h, syms[s2]));
     }
 }
 
@@ -4068,8 +4330,9 @@ static int hal_play_attempt(struct decoder *d, unsigned start_sec,
     struct hal_opened o;
     char phase[64];
     if (hal_open_stream("hal-play", &o, phase, sizeof(phase)) < 0) {
-        logf_("hal-play open failed (%s); spawning HAL service + "
-              "audioserver and retrying once", phase);
+        logf_("hal-play open failed (%s); spawning HAL service "
+              "(audioserver only if it lives) and retrying once",
+              phase);
         hal_spawn();
         audioserver_spawn();
         logf_("hal-play retry: hal-service alive=%d audioserver "

@@ -76,12 +76,37 @@ fn id() -> u16 {
     (now.subsec_nanos() ^ std::process::id()) as u16
 }
 
-/// The IPv4 addresses of `host`, asked of `servers` in turn.
+/// Domestic DNS servers asked after the network's own, the same
+/// 114DNS/AliDNS pair the browser bundle download already falls
+/// back to. media37: a NetEase search raced the DHCP lease and
+/// failed with "the network gave no DNS server" while a later
+/// download, after the lease landed, worked — music, updates and
+/// downloads now share this fallback instead of only some paths
+/// having one.
+const FALLBACK: [Ipv4Addr; 3] = [
+    Ipv4Addr::new(114, 114, 114, 114),
+    Ipv4Addr::new(223, 5, 5, 5),
+    Ipv4Addr::new(223, 6, 6, 6),
+];
+
+/// `servers`, or the domestic fallback where the network gave
+/// none at all (search raced the DHCP lease, media37). A
+/// network that named its servers is asked as named.
+fn with_fallback(servers: &[Ipv4Addr]) -> Vec<Ipv4Addr> {
+    if servers.is_empty() {
+        FALLBACK.to_vec()
+    } else {
+        servers.to_vec()
+    }
+}
+
+/// The IPv4 addresses of `host`, asked of `servers` in turn,
+/// or of the domestic fallback where the network gave none.
 pub fn lookup(host: &str, servers: &[Ipv4Addr]) -> Result<Vec<Ipv4Addr>> {
     if let Ok(address) = host.parse::<Ipv4Addr>() {
         return Ok(vec![address]);
     }
-    let servers: Vec<SocketAddrV4> = servers
+    let servers: Vec<SocketAddrV4> = with_fallback(servers)
         .iter()
         .map(|server| SocketAddrV4::new(*server, PORT))
         .collect();
@@ -273,7 +298,16 @@ mod tests {
             lookup("192.168.1.1", &[]).unwrap(),
             [Ipv4Addr::new(192, 168, 1, 1)]
         );
-        assert!(lookup("example.com", &[]).is_err());
+    }
+
+    #[test]
+    fn no_network_server_still_has_the_domestic_fallback() {
+        // media37: search before the DHCP lease landed failed
+        // outright; the fallback fills an empty list, and a
+        // network that named its servers is asked as named.
+        assert_eq!(with_fallback(&[]), FALLBACK);
+        let own = [Ipv4Addr::new(192, 168, 1, 1)];
+        assert_eq!(with_fallback(&own), own);
     }
 
     const ADDRESSES: [Ipv4Addr; 2] = [Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2)];

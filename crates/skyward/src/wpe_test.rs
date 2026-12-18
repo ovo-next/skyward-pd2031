@@ -1575,6 +1575,13 @@ pub fn browser_env(root: &Path) -> Result<Vec<(String, String)>> {
     // PD2031 in media24-28. Rank it out of autoaudiosink until
     // the bundle sink is rebuilt on PCM_MMAP; browser stays
     // silent rather than risking a kernel panic on video.
+    // media38 re-checked routing browser PCM through the
+    // HAL-write helper (FIFO to audio-probe) without a bundle
+    // rebuild: not feasible env-only. The bundle's sole
+    // Audio/Sink factory is tinyalsasink; fdsink/appsink are
+    // plain Sink klass, which autoaudiosink never selects, and
+    // WebKit's playbin audio-sink is not env-settable. Browser
+    // sound needs the bundle sink rebuilt (HAL write or mmap).
     env.push((
         "GST_PLUGIN_FEATURE_RANK".into(),
         "tinyalsasink:0".into(),
