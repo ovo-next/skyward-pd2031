@@ -1,4 +1,26 @@
-/* media38: media37's hal-play never wrote -- its directory scan
+/* media40: PANIC ROOT PROVEN from ramoops
+ * (console-ramoops_2_1moi.bin): music play -> HAL open/write
+ * -> audio_ipi_init_dsp_hifi3 with g_dma[2] NULL, adsp feature
+ * not in core_set, dsp_id invalid; reader thread ->
+ * audio_ipi_dma_msg_read -> prepare_to_wait_event NULL deref
+ * addr 0x8. NOT AFE SRAM alignment. ADSP is never loaded in
+ * recovery (LK does not inject load/sysram), and the mt6853
+ * HAL touches ADSP IPI, so media38/39 HAL-write music play
+ * kernel-panics: DO NOT BOOT them for music play. media40:
+ * HAL write/route/service/dlopen are OFF by default, only
+ * explicit WPE_AUDIO_HAL_WRITE=1 opt-in (loud warning, known
+ * panic risk). Default explicit-play path is pure AFE, no
+ * ADSP/HAL: dsp_*_en + swdsp_smartpa_process_enable forced
+ * 0, route narrowed to DL1->I2S3 + DL1->ADDA_DL only,
+ * hostless backend opened+prepared BEFORE FE dev0 mmap,
+ * commit + hw_ptr/avail consumption check ~700 ms. If DMA
+ * consumes, real audio plays through the ring; if not, close
+ * cleanly and fall back to timed silent playback (decode +
+ * realtime progress, seek/pause work) -- never a 0:00 hang,
+ * never a fake audible claim. No boot beep; boot probe does
+ * not dlopen/open the mt6853 HAL stream.
+ *
+ * media38: media37's hal-play never wrote -- its directory scan
  * took the FIRST audio.primary.*.so readdir returned, which was
  * audio.primary.default.so, the AOSP stub (supported_devices=0,
  * open_output_stream rc=0 but out=NULL frame_count=0), and
@@ -135,7 +157,9 @@
  *            mp3/flac/wav and write through the HAL stream
  *            (media37), mmap FE sweep as fallback; SIGTERM
  *            stops, SIGSTOP/SIGCONT pause/resume from the UI.
- *            WPE_AUDIO_HAL_WRITE=0    skip HAL write, mmap only
+ *            WPE_AUDIO_HAL_WRITE=1    OPT-IN ONLY: HAL write +
+ *            route/service/dlopen (media40 default OFF; ADSP
+ *            down, known kernel-panic risk, see header)
  *            WPE_AUDIO_PROBE_HAL=0    skip HAL service spawn
  *            WPE_AUDIO_HAL_ROUTE=0    skip legacy HAL route helper
  *            WPE_AUDIO_PROBE_ROUTE=0  skip mixer route writes
@@ -190,6 +214,17 @@ static int env_off(const char *name) {
 static int env_on(const char *name) {
     const char *v = getenv(name);
     return v && (!strcmp(v, "1") || !strcasecmp(v, "on"));
+}
+/* media40: every HAL-touching path (write, route helper,
+ * service/audioserver spawn, boot dlopen) is gated on this
+ * explicit opt-in. Default off = no ADSP IPI panic path. */
+static int hal_optin(void) { return env_on("WPE_AUDIO_HAL_WRITE"); }
+static void hal_optin_warn(const char *where) {
+    logf_("WARNING %s: WPE_AUDIO_HAL_WRITE=1 opt-in -- ADSP is "
+          "not loaded in recovery, mt6853 HAL touches ADSP IPI "
+          "and media38/39 panicked there (g_dma NULL, "
+          "prepare_to_wait_event deref 0x8); proceeding only "
+          "because explicitly requested", where);
 }
 /* Result files: /data/wpe when the bundle dir exists (browser run),
  * else /tmp (ramdisk run from Skyward before decrypt). */
@@ -2225,7 +2260,9 @@ static void apply_path(struct mixer *mx, const char *xml,
         } else break;
     }
 }
-static void apply_mixer_paths(struct mixer *mx) {
+/* media40: retained for reference, no longer called -- vendor
+ * speaker paths can enable dsp_* processing (ADSP panic root). */
+static void __attribute__((unused)) apply_mixer_paths(struct mixer *mx) {
     static const char *const dirs[] = {
         "/vendor/etc", "/odm/etc", "/vendor/etc/audio", NULL
     };
@@ -2253,6 +2290,111 @@ static void apply_mixer_paths(struct mixer *mx) {
         ap_closedir(dir);
     }
     logf_("mixer_paths applied ctls=%d", g_paths_applied);
+}
+
+
+/* ---- media40 pure-AFE narrow route (no ADSP/HAL) -------------- */
+static int ctl_set_zero(struct mixer_ctl *ctl) {
+    enum mixer_ctl_type type = mixer_ctl_get_type(ctl);
+    if (type == MIXER_CTL_TYPE_ENUM) {
+        int rc = mixer_ctl_set_enum_by_string(ctl, "Off");
+        if (rc) rc = mixer_ctl_set_value(ctl, 0, 0);
+        return rc;
+    }
+    int rc = 0;
+    unsigned nv = mixer_ctl_get_num_values(ctl);
+    if (!nv) nv = 1;
+    for (unsigned i = 0; i < nv; i++) {
+        int r = mixer_ctl_set_value(ctl, i, 0);
+        if (r) rc = r;
+    }
+    return rc;
+}
+/* Force every ADSP-processing enable off and clear every DL1
+ * interconnect except DL1->I2S3 and DL1->ADDA_DL (and any other
+ * source into I2S3/ADDA_DL). Interconnect controls are the
+ * "<sink>_CHn <src>_CHn" names containing a space. The old
+ * heuristic flipped every speakerish/dl1 bool on, and vendor
+ * mixer_paths speaker paths can enable dsp_* processing --
+ * both can power DAPM widgets that expect a loaded ADSP. */
+static void afe_dsp_off_and_narrow(struct mixer *mx) {
+    unsigned n = mixer_get_num_ctls(mx);
+    int dsp_off = 0, dsp_present = 0, cleared = 0, kept = 0;
+    for (unsigned i = 0; i < n; i++) {
+        struct mixer_ctl *ctl = mixer_get_ctl(mx, i);
+        if (!ctl) continue;
+        const char *name = mixer_ctl_get_name(ctl);
+        if (!name) continue;
+        int is_dsp_en =
+            (!strncasecmp(name, "dsp_", 4) &&
+             (name_has(name, "_default_en") ||
+              name_has(name, "_runtime_en"))) ||
+            !strcasecmp(name, "swdsp_smartpa_process_enable");
+        if (is_dsp_en) {
+            dsp_present++;
+            int before = mixer_ctl_get_value(ctl, 0);
+            int rc = ctl_set_zero(ctl);
+            logf_("afe dsp-off '%s' %d->0 rc=%d now=%d", name,
+                  before, rc, mixer_ctl_get_value(ctl, 0));
+            if (rc == 0) dsp_off++;
+            continue;
+        }
+        if (!strchr(name, ' ')) continue; /* not an interconnect */
+        int keep =
+            !strncasecmp(name, "I2S3_CH", 7) ||
+            !strncasecmp(name, "ADDA_DL_CH", 10);
+        int dl1_src = name_has(name, " DL1_CH");
+        if (keep && dl1_src) { kept++; continue; }
+        if (!dl1_src && !keep) continue;
+        /* DL1 into any other sink, or a non-DL1 source into
+         * I2S3/ADDA_DL: clear it if it is on. */
+        if (mixer_ctl_get_value(ctl, 0) != 0) {
+            int rc = ctl_set_zero(ctl);
+            logf_("afe route clear '%s' ->0 rc=%d now=%d", name,
+                  rc, mixer_ctl_get_value(ctl, 0));
+            if (rc == 0) cleared++;
+        }
+    }
+    logf_("afe narrow route: dsp_en present=%d forced_off=%d "
+          "dl1_kept=%d (I2S3+ADDA_DL only) cleared=%d",
+          dsp_present, dsp_off, kept, cleared);
+}
+/* media34 explicit speaker path, shared by first route and
+ * post-open reapply: DL1 -> I2S3 (MTK_SPK_I2S_OUT_TYPE=3) ->
+ * tfa SmartPA, plus DL1 -> ADDA_DL for the codec HP path. */
+static void apply_speaker_route(struct mixer *mx) {
+    static const struct { const char *n, *v; } spk[] = {
+        {"SmartPA Switch", "1"}, {"Ext_Speaker_Amp Switch", "1"},
+        {"Vivo MI2S Clock", "ON"},
+        {"HPL Mux", "LoudSPK Playback"},
+        {"HPR Mux", "LoudSPK Playback"},
+        {"ADDA_DL_CH1 DL1_CH1", "1"}, {"ADDA_DL_CH2 DL1_CH2", "1"},
+        {"I2S3_CH1 DL1_CH1", "1"}, {"I2S3_CH2 DL1_CH2", "1"},
+        {"mono mute", "0"}, {NULL, NULL}
+    };
+    /* DSP off + clear competing routes first, then set only
+     * the two wanted DL1 paths. */
+    afe_dsp_off_and_narrow(mx);
+    for (int i = 0; spk[i].n; i++) {
+        struct mixer_ctl *c = mixer_get_ctl_by_name(mx, spk[i].n);
+        if (!c) { logf_("speaker ctl '%s' ABSENT", spk[i].n); continue; }
+        int rc = mixer_ctl_get_type(c) == MIXER_CTL_TYPE_ENUM
+            ? mixer_ctl_set_enum_by_string(c, spk[i].v)
+            : mixer_ctl_set_value(c, 0, atoi(spk[i].v));
+        logf_("speaker set '%s'=%s rc=%d now=%d", spk[i].n,
+              spk[i].v, rc, mixer_ctl_get_value(c, 0));
+        if (rc == 0) g_route_set++;
+    }
+    struct mixer_ctl *mv = mixer_get_ctl_by_name(
+        mx, "mono MUSIC_48000 Playback Volume");
+    if (mv) {
+        int lo = mixer_ctl_get_range_min(mv);
+        int hi = mixer_ctl_get_range_max(mv);
+        int rc = hi > lo ? mixer_ctl_set_value(mv, 0, hi) : -1;
+        logf_("speaker 'mono MUSIC_48000 Playback Volume' "
+              "range %d..%d set=%d rc=%d now=%d", lo, hi, hi,
+              rc, mixer_ctl_get_value(mv, 0));
+    }
 }
 
 static void mixer_dump_and_route(void) {
@@ -2308,7 +2450,14 @@ static void mixer_dump_and_route(void) {
                          !name_has(name, "headset") &&
                          !name_has(name, "earpiece") &&
                          !name_has(name, "receiver") &&
-                         !name_has(name, "headphone");
+                         !name_has(name, "headphone") &&
+                         /* media40: interconnects ("<sink> <src>")
+                          * and dsp enables are set only by the
+                          * narrow route below, never flipped on
+                          * by this heuristic. */
+                         !strchr(name, ' ') &&
+                         strncasecmp(name, "dsp_", 4) != 0 &&
+                         !name_has(name, "swdsp");
         if (!speakerish) continue;
         if (type == MIXER_CTL_TYPE_INT &&
             (name_has(name, "speaker") || name_has(name, "dl1") ||
@@ -2354,58 +2503,27 @@ static void mixer_dump_and_route(void) {
         }
     }
     if (route) {
-        /* media34 explicit speaker path (media33 log: these were
-         * all off/open/0 and DMA never consumed a frame):
-         * DL1 -> I2S3 (MTK_SPK_I2S_OUT_TYPE=3) -> tfa SmartPA. */
-        static const struct { const char *n, *v; } spk[] = {
-            {"SmartPA Switch", "1"}, {"Ext_Speaker_Amp Switch", "1"},
-            {"Vivo MI2S Clock", "ON"},
-            {"HPL Mux", "LoudSPK Playback"},
-            {"HPR Mux", "LoudSPK Playback"},
-            {"ADDA_DL_CH1 DL1_CH1", "1"}, {"ADDA_DL_CH2 DL1_CH2", "1"},
-            {"I2S3_CH1 DL1_CH1", "1"}, {"I2S3_CH2 DL1_CH2", "1"},
-            {"mono mute", "0"}, {NULL, NULL}
-        };
-        for (int i = 0; spk[i].n; i++) {
-            struct mixer_ctl *c = mixer_get_ctl_by_name(mx, spk[i].n);
-            if (!c) { logf_("speaker ctl '%s' ABSENT", spk[i].n); continue; }
-            int rc = mixer_ctl_get_type(c) == MIXER_CTL_TYPE_ENUM
-                ? mixer_ctl_set_enum_by_string(c, spk[i].v)
-                : mixer_ctl_set_value(c, 0, atoi(spk[i].v));
-            logf_("speaker set '%s'=%s rc=%d now=%d", spk[i].n,
-                  spk[i].v, rc, mixer_ctl_get_value(c, 0));
-            if (rc == 0) g_route_set++;
-        }
-        struct mixer_ctl *mv = mixer_get_ctl_by_name(
-            mx, "mono MUSIC_48000 Playback Volume");
-        if (mv) {
-            int lo = mixer_ctl_get_range_min(mv);
-            int hi = mixer_ctl_get_range_max(mv);
-            /* media34 log: set '=0 rc=0' -- range max read 0, so
-             * the "max volume" write was a no-op at 0. Log the
-             * range; only write when it is a real range. */
-            int rc = hi > lo ? mixer_ctl_set_value(mv, 0, hi) : -1;
-            logf_("speaker 'mono MUSIC_48000 Playback Volume' "
-                  "range %d..%d set=%d rc=%d now=%d", lo, hi, hi,
-                  rc, mixer_ctl_get_value(mv, 0));
-        }
-        apply_mixer_paths(mx);
+        /* media40: narrow pure-AFE route only. Vendor
+         * mixer_paths speaker paths are NOT replayed: they
+         * can enable dsp_* processing that expects a loaded
+         * ADSP (the media38/39 panic root). */
+        apply_speaker_route(mx);
     }
     mixer_close(mx);
     logf_("mixer route writes ok=%d (route=%d)", g_route_set, route);
 }
 
 
-/* Re-apply the speaker route after PCM open: DAPM can drop
- * route controls when the stream starts, and the HAL applies
- * its route after opening, not before. Quiet: paths only. */
+/* Re-apply the narrow speaker route after PCM open: DAPM can
+ * drop route controls when the stream starts. media40: same
+ * dsp-off + DL1->I2S3/ADDA_DL only, no mixer_paths replay. */
 static void route_reapply(void) {
     int card = g_pcm_card >= 0 ? g_pcm_card : 0;
     struct mixer *mx = mixer_open((unsigned)card);
     if (!mx) { logf_("route_reapply mixer_open(%d) FAILED", card); return; }
-    apply_mixer_paths(mx);
+    apply_speaker_route(mx);
     mixer_close(mx);
-    logf_("route_reapply done paths=%d", g_paths_applied);
+    logf_("route_reapply done (narrow AFE route)");
 }
 
 /* ---- mmap PCM output (media31): the only sample path ------------
@@ -2489,26 +2607,13 @@ static int mmap_out_open(struct mmap_out *o, int card, unsigned dev,
     memset(o, 0, sizeof(*o));
     o->channels = channels; o->rate = rate; o->dev = dev;
     o->backend_dev = -1;
-    o->pcm = pcm_open((unsigned)card, dev, PCM_OUT | PCM_MMAP, &cfg);
-    if (!o->pcm) {
-        logf_("pcm_open mmap card%d dev%u %uHz %uch -> NULL errno=%d %s",
-              card, dev, rate, channels, errno, strerror(errno));
-        return -1;
-    }
-    if (!pcm_is_ready(o->pcm)) {
-        logf_("pcm_open mmap card%d dev%u %uHz %uch NOT READY: %s",
-              card, dev, rate, channels, pcm_get_error(o->pcm));
-        pcm_close(o->pcm); o->pcm = NULL;
-        return -1;
-    }
-    logf_("pcm_open mmap card%d dev%u %uHz %uch READY", card, dev,
-          rate, channels);
-    /* media34 opened the hostless ADDA_DL_I2S_OUT backend and
-     * started it alone before any FE frame: prepare=0,
-     * start=EPIPE on every play and at boot. media35 only
-     * prepares + pcm_link()s it here; mmap_out_start() starts
-     * FE+BE together after the first commit. At boot (sine
-     * off) nothing is started at all: no beep, no disturbance. */
+    /* media40: backend FIRST. The hostless ADDA_DL_I2S_OUT
+     * backend is opened and prepared before the FE exists, so
+     * DAPM powers the BE path before FE start; media35 opened
+     * FE first and the backend link came back -1 with nothing
+     * consuming. Start is still deferred to first commit
+     * (backend alone start=EPIPE, media34). At boot (sine off)
+     * nothing is started: no beep, no disturbance. */
     {
         FILE *f = fopen("/proc/asound/pcm", "r");
         char line[256]; int bdev = -1;
@@ -2528,15 +2633,11 @@ static int mmap_out_open(struct mmap_out *o, int card, unsigned dev,
                 errno = 0;
                 int prc = pcm_prepare(o->backend);
                 int perr = errno;
-                errno = 0;
-                int lrc = pcm_link(o->pcm, o->backend);
-                int lerr = errno;
-                o->linked = lrc == 0;
-                logf_("backend hostless dev%d prepare=%d (errno=%d %s) "
-                      "link=%d (errno=%d %s) err='%s' "
-                      "(start deferred to first commit)",
-                      bdev, prc, perr, strerror(perr), lrc, lerr,
-                      strerror(lerr), pcm_get_error(o->backend));
+                logf_("backend hostless dev%d opened+prepared "
+                      "BEFORE fe dev%u prepare=%d (errno=%d %s) "
+                      "err='%s' (start deferred to first commit)",
+                      bdev, dev, prc, perr, strerror(perr),
+                      pcm_get_error(o->backend));
             } else {
                 logf_("backend hostless dev%d NOT READY: %s", bdev,
                       o->backend ? pcm_get_error(o->backend) : "NULL");
@@ -2547,6 +2648,32 @@ static int mmap_out_open(struct mmap_out *o, int card, unsigned dev,
             logf_("backend hostless ADDA_DL_I2S_OUT not found "
                   "(bdev=%d)", bdev);
         }
+    }
+    o->pcm = pcm_open((unsigned)card, dev, PCM_OUT | PCM_MMAP, &cfg);
+    if (!o->pcm) {
+        logf_("pcm_open mmap card%d dev%u %uHz %uch -> NULL errno=%d %s",
+              card, dev, rate, channels, errno, strerror(errno));
+        if (o->backend) { pcm_close(o->backend); o->backend = NULL; }
+        return -1;
+    }
+    if (!pcm_is_ready(o->pcm)) {
+        logf_("pcm_open mmap card%d dev%u %uHz %uch NOT READY: %s",
+              card, dev, rate, channels, pcm_get_error(o->pcm));
+        pcm_close(o->pcm); o->pcm = NULL;
+        if (o->backend) { pcm_close(o->backend); o->backend = NULL; }
+        return -1;
+    }
+    logf_("pcm_open mmap card%d dev%u %uHz %uch READY "
+          "(backend dev%d already open+prepared)", card, dev,
+          rate, channels, o->backend_dev);
+    if (o->backend) {
+        errno = 0;
+        int lrc = pcm_link(o->pcm, o->backend);
+        int lerr = errno;
+        o->linked = lrc == 0;
+        logf_("backend hostless dev%d link=%d (errno=%d %s) "
+              "err='%s'", o->backend_dev, lrc, lerr,
+              strerror(lerr), pcm_get_error(o->backend));
     }
     return 0;
 }
@@ -2655,36 +2782,52 @@ static long mmap_out_write(struct mmap_out *o, const short *buf,
  * that consumes silence will consume the song; a dev that does
  * not is closed and the next is tried, each bounded. */
 static int mmap_out_consumes(struct mmap_out *o, int wait_ms) {
-    static const short zeros[4096 * 2];
     void *areas = NULL;
     unsigned offset = 0, avail = 4096;
     if (pcm_mmap_begin(o->pcm, &areas, &offset, &avail) < 0 ||
         !areas || avail == 0) {
         logf_("probe dev%u begin FAILED avail=%u err='%s'", o->dev,
               avail, pcm_get_error(o->pcm));
+        logf_("VERDICT consumes=no dev%u (mmap begin failed)", o->dev);
         return 0;
     }
     volatile uint32_t *dst = (volatile uint32_t *)areas + offset;
     for (unsigned i = 0; i < avail; i++) dst[i] = 0;
-    (void)zeros;
     int committed = pcm_mmap_commit(o->pcm, offset, avail);
     logf_("probe dev%u committed=%d/%u", o->dev, committed, avail);
-    if (committed <= 0) return 0;
+    if (committed <= 0) {
+        logf_("VERDICT consumes=no dev%u (commit failed)", o->dev);
+        return 0;
+    }
     o->frames_written += (unsigned)committed;
     mmap_out_start(o);
+    /* media40: judge by the consumer -- hw_ptr advancing or
+     * avail reopening within the bounded wait (~700 ms). */
+    unsigned hw0 = 0;
+    struct timespec ts = {0};
+    int hrc0 = pcm_mmap_get_hw_ptr(o->pcm, &hw0, &ts);
+    logf_("probe dev%u hw_ptr baseline=%u (rc=%d), watching "
+          "hw_ptr/avail for %d ms", o->dev, hw0, hrc0, wait_ms);
     long long t0 = now_ms();
     while (now_ms() - t0 < wait_ms && !g_play_stop) {
         int a = pcm_mmap_avail(o->pcm);
-        if (a > 0) {
-            logf_("probe dev%u CONSUMES avail=%d after %lld ms",
-                  o->dev, a, now_ms() - t0);
+        unsigned hw = 0;
+        int hrc = pcm_mmap_get_hw_ptr(o->pcm, &hw, &ts);
+        if (a > 0 || (hrc == 0 && hw != hw0)) {
+            logf_("probe dev%u CONSUMES avail=%d hw_ptr=%u->%u "
+                  "after %lld ms", o->dev, a, hw0, hw,
+                  now_ms() - t0);
             mmap_out_state(o, "probe-ok");
+            logf_("VERDICT consumes=yes dev%u (pure AFE, no HAL)",
+                  o->dev);
             return 1;
         }
         usleep(20000);
     }
     logf_("probe dev%u no consumption in %d ms", o->dev, wait_ms);
     mmap_out_state(o, "probe-dead");
+    logf_("VERDICT consumes=no dev%u (hw_ptr/avail frozen, "
+          "pure AFE attempt bounded)", o->dev);
     return 0;
 }
 
@@ -3172,6 +3315,11 @@ static void kill_stray_audioserver(const char *why) {
 }
 
 static void audioserver_spawn(void) {
+    if (!hal_optin()) {
+        logf_("audioserver NOT spawned: HAL off by default "
+              "(media40, WPE_AUDIO_HAL_WRITE=1 opt-in only)");
+        return;
+    }
     /* media38 gate: only after the HAL service is proven alive. */
     if (!g_hal_alive) {
         logf_("audioserver NOT spawned: HAL service not alive "
@@ -3487,6 +3635,15 @@ static int hal_try_candidate(const char *tag, const char *so,
 static int hal_open_stream(const char *tag, struct hal_opened *o,
                            char *phase, size_t phase_sz) {
     memset(o, 0, sizeof(*o));
+    if (!hal_optin()) {
+        /* media40 central gate: no mt6853 stream open (ADSP
+         * IPI panic path) without explicit opt-in. */
+        logf_("%s: HAL stream open REFUSED, HAL off by default "
+              "(WPE_AUDIO_HAL_WRITE=1 opt-in only)", tag);
+        snprintf(phase, phase_sz, "refused hal-off-default");
+        return -1;
+    }
+    hal_optin_warn(tag);
     snprintf(phase, phase_sz, "open-start");
     struct hal_candidate cand[16];
     int n = hal_collect_candidates(tag, cand, 16);
@@ -3646,7 +3803,7 @@ static int hal_writer_flush(struct hal_writer *w) {
     if (!w->writes) {
         logf_("hal-play FIRST WRITE %u bytes (chunk=%u frames "
               "rate=%u) -- stock HAL path; if the kernel panics "
-              "here, WPE_AUDIO_HAL_WRITE=0 restores mmap-only",
+              "here, unset WPE_AUDIO_HAL_WRITE for safe default",
               bytes, w->chunk_frames, w->o->rate);
         log_pcm_status("before-first-write");
         sync();
@@ -3780,6 +3937,12 @@ static void hal_route_stop_handler(int sig) {
  * commands from the parent via the cmd file. Fallback path
  * only since media37 (hal-play writes through the stream). */
 static int hal_route_child(void) {
+    if (!hal_optin()) {
+        logf_("hal-route REFUSED: HAL off by default (media40)");
+        hal_route_ready_write("refused hal-off-default");
+        return 3;
+    }
+    hal_optin_warn("hal-route");
     signal(SIGTERM, hal_route_stop_handler);
     signal(SIGINT, hal_route_stop_handler);
     logf_("hal-route start pid=%d LD_LIBRARY_PATH=%s", (int)getpid(),
@@ -3831,8 +3994,14 @@ static int hal_route_child(void) {
  * the 64-bit libpath), wait for its ready phase. Returns the
  * helper pid, or -1 where the HAL route could not be raised;
  * `phase` receives the ready line either way for the verdict. */
-static pid_t hal_route_begin(char *phase, size_t phase_sz) {
+static __attribute__((unused)) pid_t hal_route_begin(char *phase, size_t phase_sz) {
     snprintf(phase, phase_sz, "not-started");
+    if (!hal_optin()) {
+        logf_("hal-route skipped: HAL off by default (media40, "
+              "no mt6853 stream open without opt-in)");
+        snprintf(phase, phase_sz, "skipped hal-off-default");
+        return -1;
+    }
     if (env_off("WPE_AUDIO_HAL_ROUTE")) {
         logf_("hal-route skipped (WPE_AUDIO_HAL_ROUTE=0)");
         snprintf(phase, phase_sz, "skipped-env");
@@ -3903,7 +4072,7 @@ static pid_t hal_route_begin(char *phase, size_t phase_sz) {
     return -1;
 }
 
-static void hal_route_cmd(pid_t pid, const char *cmd) {
+static __attribute__((unused)) void hal_route_cmd(pid_t pid, const char *cmd) {
     if (pid <= 0) return;
     FILE *f = fopen(HAL_ROUTE_CMD, "w");
     if (!f) {
@@ -3928,7 +4097,7 @@ static void hal_route_cmd(pid_t pid, const char *cmd) {
     logf_("hal-route cmd %s not acked in 2 s", cmd);
 }
 
-static void hal_route_end(pid_t pid) {
+static __attribute__((unused)) void hal_route_end(pid_t pid) {
     if (pid <= 0) return;
     kill(pid, SIGTERM);
     for (int i = 0; i < 20; i++) {
@@ -3952,6 +4121,12 @@ static void hal_route_end(pid_t pid) {
  * init, so setenv in this process would not move the search
  * path that missed libaudioutils.so/libfmq.so. */
 static void hal_dlopen_child(void) {
+    if (!hal_optin()) {
+        logf_("hal-dlopen skipped: boot probe does not dlopen "
+              "mt6853 HAL by default (media40)");
+        return;
+    }
+    hal_optin_warn("hal-dlopen");
     char libpath[4096];
     hal_libpath(2, libpath, sizeof(libpath));
     logf_("hal-dlopen re-exec LD_LIBRARY_PATH=%s", libpath);
@@ -3976,6 +4151,11 @@ static void hal_dlopen_child(void) {
 }
 
 static void hal_dlopen_mode(void) {
+    if (!hal_optin()) {
+        logf_("hal-dlopen REFUSED: HAL off by default (media40)");
+        return;
+    }
+    hal_optin_warn("hal-dlopen");
     /* media38: same ranked candidate order as hal-play, so the
      * boot probe reports mt6853 first, not the default stub;
      * plus the HIDL impl wherever the partition walk finds it. */
@@ -4030,6 +4210,13 @@ static int process_running(const char *needle) {
  * daemon strips it unconditionally. Left running if it stays
  * up (it opens no PCM until a stream is created). */
 static void hal_spawn(void) {
+    if (!hal_optin()) {
+        logf_("hal service NOT spawned: HAL off by default "
+              "(media40; service opens mt6853/ADSP IPI path, "
+              "WPE_AUDIO_HAL_WRITE=1 opt-in only)");
+        return;
+    }
+    hal_optin_warn("hal-spawn");
     if (g_hal_spawned) { logf_("hal spawn already attempted"); return; }
     if (env_off("WPE_AUDIO_PROBE_HAL")) {
         logf_("hal spawn skipped (env)");
@@ -4308,6 +4495,61 @@ static unsigned long long mmap_progress_frames(void *ctx) {
         ? m->out->frames_written - m->base : 0;
 }
 
+/* media40 silent timed fallback: decode continues, progress
+ * advances at realtime, seek (restart at start_sec) and pause
+ * (SIGSTOP) work, but nothing is audible and we say so. Pacing
+ * counts 5 ms slices, not wall deadlines, so a SIGSTOP pause
+ * does not make playback race to catch up on resume. */
+struct silent_writer {
+    unsigned long long paced;
+    unsigned long long base; /* frames already played (mmap) */
+    unsigned rate;
+};
+static long silent_writer_write(void *ctx, const short *buf,
+                                unsigned frames) {
+    struct silent_writer *w = ctx;
+    (void)buf;
+    unsigned long long target_ms =
+        (unsigned long long)frames * 1000ULL / w->rate;
+    unsigned long long done_ms = 0;
+    while (done_ms < target_ms && !g_play_stop) {
+        unsigned slice = target_ms - done_ms > 5
+                             ? 5 : (unsigned)(target_ms - done_ms);
+        usleep(slice * 1000);
+        done_ms += slice;
+        w->paced = (unsigned long long)frames * done_ms /
+                   (target_ms ? target_ms : 1);
+    }
+    /* paced is cumulative for this chunk only in the line
+     * above; fold it into a running total via base trick:
+     * progress_frames reads base+paced, and each completed
+     * chunk moves paced into base. */
+    w->base += w->paced;
+    unsigned long long chunk_paced = w->paced;
+    w->paced = 0;
+    (void)chunk_paced;
+    return g_play_stop ? -1 : (long)frames;
+}
+static unsigned long long silent_progress_frames(void *ctx) {
+    struct silent_writer *w = ctx;
+    return w->base + w->paced;
+}
+static int play_silent_fallback(struct decoder *d,
+                                unsigned start_sec,
+                                unsigned *dur_sec,
+                                unsigned long long base_frames) {
+    logf_("play: silent fallback ADSP not loaded, no panic "
+          "path -- decode + realtime progress only, NOT "
+          "audible (pure AFE DMA did not consume)");
+    struct silent_writer sw = { 0, base_frames, 48000 };
+    struct play_writer pw = { &sw, silent_writer_write,
+                              silent_progress_frames, NULL, 48000 };
+    int rc = play_stream_loop(d, &pw, start_sec, dur_sec);
+    logf_("play: silent fallback done rc=%d paced=%llu frames "
+          "stop=%d", rc, sw.base, (int)g_play_stop);
+    return 0;
+}
+
 /* media37 primary path: write through the HAL stream in this
  * process. Attempt 1 stands alone (single HAL instance; an
  * audioserver that also opens the primary device would contend
@@ -4322,6 +4564,12 @@ static unsigned long long mmap_progress_frames(void *ctx) {
 static int hal_play_attempt(struct decoder *d, unsigned start_sec,
                             unsigned *dur_sec, unsigned *played_sec) {
     *played_sec = 0;
+    if (!hal_optin()) {
+        logf_("hal-play REFUSED: HAL write off by default "
+              "(media40)");
+        return 0;
+    }
+    hal_optin_warn("hal-play");
     logf_("hal-play attempt: hal-service running=%d audioserver "
           "running=%d LD_LIBRARY_PATH=%s",
           process_running("android.hardware.audio"),
@@ -4400,10 +4648,10 @@ static int play_file(const char *path, unsigned start_sec,
      * dlopen(audio.primary) resolves its system libs (bionic
      * reads the variable at linker init). exec keeps our pid,
      * so the UI's SIGSTOP pause / SIGTERM stop still address
-     * the writer. WPE_AUDIO_HAL_WRITE=0 skips HAL write (and
-     * the re-exec) entirely: mmap-only escape hatch. */
-    if (!getenv("WPE_AUDIO_HAL_PLAY_REEXEC") &&
-        !env_off("WPE_AUDIO_HAL_WRITE")) {
+     * the writer. media40: re-exec only on explicit
+     * WPE_AUDIO_HAL_WRITE=1 opt-in; default never dlopens HAL. */
+    if (!getenv("WPE_AUDIO_HAL_PLAY_REEXEC") && hal_optin()) {
+        hal_optin_warn("play re-exec");
         char libpath[4096], a_start[16], a_dur[16];
         hal_libpath(2, libpath, sizeof(libpath));
         snprintf(a_start, sizeof(a_start), "%u", start_sec);
@@ -4506,17 +4754,6 @@ static int play_file(const char *path, unsigned start_sec,
         }
     }
 
-    if (card_count() <= 0 && env_off("WPE_AUDIO_PLAY_FORCE") &&
-        !getenv("WPE_AUDIO_PLAY_FORCE")) {
-        logf_("play: no ALSA card"); return 3;
-    }
-    ensure_snd_nodes();
-    mixer_dump_and_route();
-    int card = g_pcm_card >= 0 ? g_pcm_card : 0;
-    unsigned devs[16];
-    int ndevs = playback_devs(card, devs, 16);
-    struct mmap_out out;
-    memset(&out, 0, sizeof(out));
     /* Duration for the progress bar from the first second: the
      * UI's known length wins (a streaming cache file's size
      * cannot say it), then decoder totals, then size/bitrate. */
@@ -4530,12 +4767,13 @@ static int play_file(const char *path, unsigned start_sec,
                                  (d.mp3_bitrate_kbps * 1000ULL));
     }
     play_pos_write(start_sec, dur_sec);
-    logf_("play: dur=%us (known=%u) pos file written before sweep",
-          dur_sec, known_dur_sec);
+    logf_("play: dur=%us (known=%u) pos file written", dur_sec,
+          known_dur_sec);
 
-    /* media37 primary: write through the HAL stream itself.
-     * Only on failure does the media36 route+sweep below run. */
-    if (!env_off("WPE_AUDIO_HAL_WRITE")) {
+    /* media40: HAL write only on explicit opt-in (known ADSP
+     * IPI panic). Default: pure AFE attempt, then silent. */
+    if (hal_optin()) {
+        hal_optin_warn("play");
         unsigned played_sec = 0;
         if (hal_play_attempt(&d, start_sec, &dur_sec, &played_sec)) {
             decoder_close(&d);
@@ -4544,82 +4782,77 @@ static int play_file(const char *path, unsigned start_sec,
         if (g_play_stop) { decoder_close(&d); return 0; }
         start_sec += played_sec;
         play_pos_write(start_sec, dur_sec);
-        logf_("play: HAL write path failed, mmap fallback at +%us",
-              start_sec);
+        logf_("play: HAL opt-in path failed, pure AFE attempt "
+              "at +%us", start_sec);
     } else {
-        logf_("play: WPE_AUDIO_HAL_WRITE=0, mmap-only path");
+        logf_("play: HAL write OFF by default (media40, ADSP "
+              "not loaded; WPE_AUDIO_HAL_WRITE=1 is the known-"
+              "panic opt-in) -- pure AFE attempt, no HAL "
+              "service/route/dlopen");
     }
 
-    /* media36 HAL route: vendor HAL service first, then the
-     * legacy audio.primary stream held open by the hal-route
-     * helper (route/ADSP init applied by the HAL itself), then
-     * audioserver. Sweep FEs in each HAL state -- stream held,
-     * standby, closed -- because which state leaves a consuming
-     * FE is exactly what media35 could not tell us. Samples
-     * still move only through our mmap ring. */
-    hal_spawn();
-    char hal_phase[128];
-    pid_t hal_helper = hal_route_begin(hal_phase, sizeof(hal_phase));
-    audioserver_spawn();
-    logf_("play: hal-service alive=%d audioserver alive=%d "
-          "hal-route phase=%s",
-          g_hal_alive, g_audioserver_alive, hal_phase);
-
-    const char *force = getenv("WPE_AUDIO_PLAY_DEV");
+    int have_card = card_count() > 0;
+    struct mmap_out out;
+    memset(&out, 0, sizeof(out));
     int opened = 0;
-    const char *phase_names[3] = {
-        "hal-stream-held", "hal-standby", "hal-stream-closed"
-    };
-    for (int phase = 0; phase < 3 && !opened && !g_play_stop; phase++) {
-        if (phase == 1) {
-            if (hal_helper <= 0) break;
-            hal_route_cmd(hal_helper, "standby");
-        } else if (phase == 2) {
-            if (hal_helper <= 0) break;
-            hal_route_cmd(hal_helper, "close");
-        }
-        /* media35 sweep, kept: each Playback_* FE (dev0..9;
-         * HDMI/hostless cannot be the speaker), first whose DMA
-         * consumes a silent ring wins. WPE_AUDIO_PLAY_DEV
-         * forces one dev. */
-        for (int i = 0; i < ndevs && !opened && !g_play_stop; i++) {
-            if (devs[i] > 9) continue;
-            if (force && devs[i] != (unsigned)atoi(force)) continue;
-            if (mmap_out_open(&out, card, devs[i], 48000, 2) < 0)
-                continue;
+    if (!have_card) {
+        logf_("play: no ALSA card -- skipping AFE attempt");
+    } else if (!g_play_stop) {
+        ensure_snd_nodes();
+        /* Step 1+2: dsp_*_en/swdsp off, route narrowed to
+         * DL1->I2S3 + DL1->ADDA_DL, SmartPA/MI2S/HPL/HPR. */
+        mixer_dump_and_route();
+        int card = g_pcm_card >= 0 ? g_pcm_card : 0;
+        const char *force = getenv("WPE_AUDIO_PLAY_DEV");
+        unsigned dev = force ? (unsigned)atoi(force) : 0;
+        /* Step 3+4: backend hostless opened+prepared BEFORE
+         * FE dev0 mmap (inside mmap_out_open), route reapply,
+         * commit silent ring, hw_ptr/avail check ~700 ms. */
+        logf_("play: pure AFE attempt card%d fe dev%u "
+              "(dsp-off + narrow route done, backend-first, "
+              "700 ms consumption check)", card, dev);
+        if (mmap_out_open(&out, card, dev, 48000, 2) == 0) {
             route_reapply();
-            if (mmap_out_consumes(&out, devs[i] == 0 ? 900 : 350)) {
+            if (mmap_out_consumes(&out, 700)) {
                 opened = 1;
-                logf_("play: using dev%u (DMA consumes) phase=%s",
-                      devs[i], phase_names[phase]);
+                logf_("play: using dev%u (DMA consumes, pure "
+                      "AFE) -- real audio through mmap ring",
+                      dev);
             } else {
                 mmap_out_close(&out, 0);
+                logf_("play: AFE dev%u closed cleanly after "
+                      "consumes=no", dev);
             }
+        } else {
+            logf_("play: AFE dev%u open failed", dev);
         }
-        logf_("play: sweep phase=%s opened=%d", phase_names[phase],
-              opened);
     }
-    if (!opened) {
-        logf_("play: VERDICT no FE consumed in any HAL state "
-              "(hal-service alive=%d audioserver alive=%d "
-              "hal-route=%s) -- if hal-route never opened, the "
-              "missing lib/service is named above; if it opened "
-              "and still nothing consumed, the blocker is below "
-              "the HAL (ADSP/DAPM kernel state), not route writes",
-              g_hal_alive, g_audioserver_alive, hal_phase);
-        hal_route_end(hal_helper);
-        return 3;
+    if (g_play_stop) { decoder_close(&d); return 0; }
+
+    if (opened) {
+        struct mmap_writer mw = { &out, out.frames_written };
+        struct play_writer pw = { &mw, mmap_writer_write,
+                                  mmap_progress_frames, NULL, 48000 };
+        int rc = play_stream_loop(&d, &pw, start_sec, &dur_sec);
+        unsigned long long played = mmap_progress_frames(&mw);
+        mmap_out_close(&out, rc == 0);
+        if (rc == 0 || g_play_stop) {
+            decoder_close(&d);
+            return 0;
+        }
+        logf_("play: mmap DMA stalled mid-song after %llu "
+              "frames -- continuing decoder in silent fallback "
+              "instead of aborting at a frozen progress bar",
+              played);
+        int src = play_silent_fallback(&d, start_sec, &dur_sec,
+                                       played);
+        decoder_close(&d);
+        return src;
     }
 
-    /* Fallback: same decode loop, mmap writer at 48k. */
-    struct mmap_writer mw = { &out, out.frames_written };
-    struct play_writer pw = { &mw, mmap_writer_write,
-                              mmap_progress_frames, NULL, 48000 };
-    play_stream_loop(&d, &pw, start_sec, &dur_sec);
-    mmap_out_close(&out, 1);
-    hal_route_end(hal_helper);
+    int src = play_silent_fallback(&d, start_sec, &dur_sec, 0);
     decoder_close(&d);
-    return 0;
+    return src;
 }
 
 int main(int argc, char **argv) {
@@ -4635,10 +4868,12 @@ int main(int argc, char **argv) {
     }
     g_t0 = now_ms();
     alarm(25); /* backstop; launcher kills at 15 s, phases self-bound */
-    logf_("start pid=%d uid=%d sine=%d hal=%d route=%d init=%d "
-          "insmod=%d on_device=%d", (int)getpid(), (int)getuid(),
+    logf_("start pid=%d uid=%d sine=%d hal_optin=%d route=%d init=%d "
+          "insmod=%d on_device=%d (media40: HAL off by default, "
+          "no boot beep, no mt6853 dlopen/open)", (int)getpid(),
+          (int)getuid(),
           env_on("WPE_AUDIO_PROBE_SINE"),
-          !env_off("WPE_AUDIO_PROBE_HAL"),
+          hal_optin(),
           !env_off("WPE_AUDIO_PROBE_ROUTE"),
           !env_off("WPE_AUDIO_PROBE_INIT"),
           !env_off("WPE_AUDIO_PROBE_INSMOD"), on_device());

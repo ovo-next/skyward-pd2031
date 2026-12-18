@@ -925,11 +925,11 @@ fn spawn_audio_probe() {
                 std::thread::sleep(std::time::Duration::from_secs(2));
             }
             let _ = skyward_sys::kmsg("audio-probe: starting from ramdisk");
-            // media36: the HAL service spawn is no longer
-            // disabled -- with the fixed library path it is the
-            // route/ADSP init the mmap path was missing. It
-            // opens no PCM until a stream is created, and the
-            // probe still makes no sound at boot (sine off).
+            // media40: HAL service/route/dlopen are OFF by
+            // default in the probe (ADSP never loaded in
+            // recovery; mt6853 HAL touches ADSP IPI and
+            // panicked media38/39 music play). Boot probe
+            // inventories + narrow AFE route only, no beep.
             let child = std::process::Command::new(PROBE)
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())

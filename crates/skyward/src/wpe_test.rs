@@ -1570,15 +1570,15 @@ pub fn browser_env(root: &Path) -> Result<Vec<(String, String)>> {
     // wants netd, which recovery has not got) and the bundle's
     // CA store for TLS.
     env.push(("WPE_DNS_SHIM".into(), "1".into()));
-    // media39: the bundle's tinyalsasink is rebuilt on
-    // PCM_MMAP (pcm_open flags 4 -> 5 in libgsttinyalsa.so),
-    // so pcm_writei takes tinyalsa's mmap_transfer branch
-    // instead of the WRITEI ioctl whose kernel copy into AFE
-    // SRAM panicked PD2031 in media24-28. The media36 rank-out
-    // (tinyalsasink:0, browser silent) is therefore gone and
-    // autoaudiosink may select it again. Consumption still
-    // depends on the AFE/DMA actually running; if the ring
-    // never drains the sink stalls rather than panicking.
+    // media40: tinyalsasink rank-out restored. media39's
+    // PCM_MMAP sink cannot panic via WRITEI, but with ADSP
+    // never loaded in recovery (ramoops: audio_ipi_init_
+    // dsp_hifi3, g_dma[2] NULL, prepare_to_wait_event NULL
+    // deref) the AFE ring does not consume, so the sink
+    // stalls video instead of sounding. Honest silent
+    // browser, smooth video, no panic path; the media39
+    // bundle manifest above is unchanged.
+    env.push(("GST_PLUGIN_FEATURE_RANK".into(), "tinyalsasink:0".into()));
     env.push(("SSL_CERT_FILE".into(), root.join("etc/ssl/certs/ca-certificates.crt").display().to_string()));
     Ok(env)
 }
