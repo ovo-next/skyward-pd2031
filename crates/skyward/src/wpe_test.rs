@@ -297,184 +297,184 @@ pub struct Manifest {
 /// The bundle this build downloads.
 pub const MANIFEST: Manifest = Manifest {
     archive_name: "wpe-device-bundle.tar.xz",
-    archive_size: 50_868_236,
-    archive_sha256: "fcc15d4b112afc11558a957ae0e977b749e76104c1c75ed289f9af201c703f32",
+    archive_size: 50_864_640,
+    archive_sha256: "599a16bc41d02ddd89a1a3cfcfcf934301385822c1d668abc88cbeac1d3f7a16",
     unpacked_size: 199_971_392,
     chunks: &[
         Chunk {
             path: "",
             npm_path: "",
-            gitee_path: "ovo-1145/wpe-pd2031-bundle-media11/master/wpe-device-bundle.tar.xz.part00",
+            gitee_path: "ovo-1145/wpe-pd2031-bundle-media39/master/wpe-device-bundle.tar.xz.part00",
             size: 2_097_152,
             sha256: "8037b0fd76ce00f3b99cbc1d6524bee9468b6e302095ca4eb9f60a2a4ae6f73d",
         },
         Chunk {
             path: "",
             npm_path: "",
-            gitee_path: "ovo-1145/wpe-pd2031-bundle-media11/master/wpe-device-bundle.tar.xz.part01",
+            gitee_path: "ovo-1145/wpe-pd2031-bundle-media39/master/wpe-device-bundle.tar.xz.part01",
             size: 2_097_152,
             sha256: "24e4eaf306866bb3941a1ff4fb2d210b0f1c56ca27078c661433b39a09888b73",
         },
         Chunk {
             path: "",
             npm_path: "",
-            gitee_path: "ovo-1145/wpe-pd2031-bundle-media11/master/wpe-device-bundle.tar.xz.part02",
+            gitee_path: "ovo-1145/wpe-pd2031-bundle-media39/master/wpe-device-bundle.tar.xz.part02",
             size: 2_097_152,
             sha256: "80a884fd9485e74b80d752261565d1d313c1b9d555919b6d9b650ec6e5a4d790",
         },
         Chunk {
             path: "",
             npm_path: "",
-            gitee_path: "ovo-1145/wpe-pd2031-bundle-media11/master/wpe-device-bundle.tar.xz.part03",
+            gitee_path: "ovo-1145/wpe-pd2031-bundle-media39/master/wpe-device-bundle.tar.xz.part03",
             size: 2_097_152,
             sha256: "750efb28999785e26a8cf7a5ab6efb05127ac40227b3345f6120cdc6905d2fdc",
         },
         Chunk {
             path: "",
             npm_path: "",
-            gitee_path: "ovo-1145/wpe-pd2031-bundle-media11/master/wpe-device-bundle.tar.xz.part04",
+            gitee_path: "ovo-1145/wpe-pd2031-bundle-media39/master/wpe-device-bundle.tar.xz.part04",
             size: 2_097_152,
             sha256: "ae53533607bc37100b891af8d226e9e068cda8b2045083a92e941ac64c63aaf7",
         },
         Chunk {
             path: "",
             npm_path: "",
-            gitee_path: "ovo-1145/wpe-pd2031-bundle-media11/master/wpe-device-bundle.tar.xz.part05",
+            gitee_path: "ovo-1145/wpe-pd2031-bundle-media39/master/wpe-device-bundle.tar.xz.part05",
             size: 2_097_152,
             sha256: "5b437217152d2d3dbe4e716e3070c7ea3cc0dd5031c2447a64ec20b32d168051",
         },
         Chunk {
             path: "",
             npm_path: "",
-            gitee_path: "ovo-1145/wpe-pd2031-bundle-media11/master/wpe-device-bundle.tar.xz.part06",
+            gitee_path: "ovo-1145/wpe-pd2031-bundle-media39/master/wpe-device-bundle.tar.xz.part06",
             size: 2_097_152,
             sha256: "3c5fbd9f96a7b00ed56d232290f293e8a9a4ea02997d95f21f300b1d76b301f1",
         },
         Chunk {
             path: "",
             npm_path: "",
-            gitee_path: "ovo-1145/wpe-pd2031-bundle-media11/master/wpe-device-bundle.tar.xz.part07",
+            gitee_path: "ovo-1145/wpe-pd2031-bundle-media39/master/wpe-device-bundle.tar.xz.part07",
             size: 2_097_152,
             sha256: "64f909d2455aac3cf902891ffde447e6277cbf22a234c0c952162cf8e4876cd4",
         },
         Chunk {
             path: "",
             npm_path: "",
-            gitee_path: "ovo-1145/wpe-pd2031-bundle-media11/master/wpe-device-bundle.tar.xz.part08",
+            gitee_path: "ovo-1145/wpe-pd2031-bundle-media39/master/wpe-device-bundle.tar.xz.part08",
             size: 2_097_152,
             sha256: "42e07fd37a1f892c28371cfd49d9769807f71e94db156f6680e7bcde929cb483",
         },
         Chunk {
             path: "",
             npm_path: "",
-            gitee_path: "ovo-1145/wpe-pd2031-bundle-media11/master/wpe-device-bundle.tar.xz.part09",
+            gitee_path: "ovo-1145/wpe-pd2031-bundle-media39/master/wpe-device-bundle.tar.xz.part09",
             size: 2_097_152,
             sha256: "7d93f977adbab6856670f731ee89131716e50beda5258239ac4c870d61aaf911",
         },
         Chunk {
             path: "",
             npm_path: "",
-            gitee_path: "ovo-1145/wpe-pd2031-bundle-media11/master/wpe-device-bundle.tar.xz.part10",
+            gitee_path: "ovo-1145/wpe-pd2031-bundle-media39/master/wpe-device-bundle.tar.xz.part10",
             size: 2_097_152,
             sha256: "c7136dcb1cbe36b6b398208e356a396cabfb457d3ac62ad828775fd99f063482",
         },
         Chunk {
             path: "",
             npm_path: "",
-            gitee_path: "ovo-1145/wpe-pd2031-bundle-media11/master/wpe-device-bundle.tar.xz.part11",
+            gitee_path: "ovo-1145/wpe-pd2031-bundle-media39/master/wpe-device-bundle.tar.xz.part11",
             size: 2_097_152,
             sha256: "b4301c2c5ba91865f1cb728ed4fae9b08f7f8818437712f83d4b3102930869a5",
         },
         Chunk {
             path: "",
             npm_path: "",
-            gitee_path: "ovo-1145/wpe-pd2031-bundle-media11/master/wpe-device-bundle.tar.xz.part12",
+            gitee_path: "ovo-1145/wpe-pd2031-bundle-media39/master/wpe-device-bundle.tar.xz.part12",
             size: 2_097_152,
             sha256: "223110afc63f79d8a699279f8799564970592827467692f505ba777185b03417",
         },
         Chunk {
             path: "",
             npm_path: "",
-            gitee_path: "ovo-1145/wpe-pd2031-bundle-media11/master/wpe-device-bundle.tar.xz.part13",
+            gitee_path: "ovo-1145/wpe-pd2031-bundle-media39/master/wpe-device-bundle.tar.xz.part13",
             size: 2_097_152,
             sha256: "785b36b6a8917ece6e3e7c8af2f51d4bf0d975abb7befe2d4ce7a5741f9413bd",
         },
         Chunk {
             path: "",
             npm_path: "",
-            gitee_path: "ovo-1145/wpe-pd2031-bundle-media11/master/wpe-device-bundle.tar.xz.part14",
+            gitee_path: "ovo-1145/wpe-pd2031-bundle-media39/master/wpe-device-bundle.tar.xz.part14",
             size: 2_097_152,
             sha256: "6a61b5499d5e83a9efbab076f0df2bab61f621ca3430331880edeb65efa95aa2",
         },
         Chunk {
             path: "",
             npm_path: "",
-            gitee_path: "ovo-1145/wpe-pd2031-bundle-media11/master/wpe-device-bundle.tar.xz.part15",
+            gitee_path: "ovo-1145/wpe-pd2031-bundle-media39/master/wpe-device-bundle.tar.xz.part15",
             size: 2_097_152,
             sha256: "ba6aa12fd01604d9ffbcb684460134ca05fda2c55ce313472ab3db49c3f17d8a",
         },
         Chunk {
             path: "",
             npm_path: "",
-            gitee_path: "ovo-1145/wpe-pd2031-bundle-media11/master/wpe-device-bundle.tar.xz.part16",
+            gitee_path: "ovo-1145/wpe-pd2031-bundle-media39/master/wpe-device-bundle.tar.xz.part16",
             size: 2_097_152,
             sha256: "8077f1e86c6e6511bc2ace034037ec736f2475c2502e2c83b0838bcf16075c36",
         },
         Chunk {
             path: "",
             npm_path: "",
-            gitee_path: "ovo-1145/wpe-pd2031-bundle-media11/master/wpe-device-bundle.tar.xz.part17",
+            gitee_path: "ovo-1145/wpe-pd2031-bundle-media39/master/wpe-device-bundle.tar.xz.part17",
             size: 2_097_152,
             sha256: "b02952a685058563403034d1b2a63d186036a1baaf355ad72c414df9dae01975",
         },
         Chunk {
             path: "",
             npm_path: "",
-            gitee_path: "ovo-1145/wpe-pd2031-bundle-media11/master/wpe-device-bundle.tar.xz.part18",
+            gitee_path: "ovo-1145/wpe-pd2031-bundle-media39/master/wpe-device-bundle.tar.xz.part18",
             size: 2_097_152,
             sha256: "06b29960eb398eb2c2d6a05bbcfc2063d275e23ea6c702082bba46a73661cd8f",
         },
         Chunk {
             path: "",
             npm_path: "",
-            gitee_path: "ovo-1145/wpe-pd2031-bundle-media11/master/wpe-device-bundle.tar.xz.part19",
+            gitee_path: "ovo-1145/wpe-pd2031-bundle-media39/master/wpe-device-bundle.tar.xz.part19",
             size: 2_097_152,
             sha256: "18ba25149b7f0e7b4396250af0fe9fe5900f8c9d47dc464b5c88cc6292db7143",
         },
         Chunk {
             path: "",
             npm_path: "",
-            gitee_path: "ovo-1145/wpe-pd2031-bundle-media11/master/wpe-device-bundle.tar.xz.part20",
+            gitee_path: "ovo-1145/wpe-pd2031-bundle-media39/master/wpe-device-bundle.tar.xz.part20",
             size: 2_097_152,
             sha256: "fdd6bbab85f66e16f19b7a2925970f2cf21e8cc5a45f849df46ca5792e10ecd8",
         },
         Chunk {
             path: "",
             npm_path: "",
-            gitee_path: "ovo-1145/wpe-pd2031-bundle-media11/master/wpe-device-bundle.tar.xz.part21",
+            gitee_path: "ovo-1145/wpe-pd2031-bundle-media39/master/wpe-device-bundle.tar.xz.part21",
             size: 2_097_152,
-            sha256: "36c9ef23f05cc7e09d23122b8ae2865e00b67ee44d7c56bc2b6b3bcc62af502c",
+            sha256: "dd63f9bbf73a353dfa5090d2019f1cb883b22127b4fb39814e82d37feb110e48",
         },
         Chunk {
             path: "",
             npm_path: "",
-            gitee_path: "ovo-1145/wpe-pd2031-bundle-media11/master/wpe-device-bundle.tar.xz.part22",
+            gitee_path: "ovo-1145/wpe-pd2031-bundle-media39/master/wpe-device-bundle.tar.xz.part22",
             size: 2_097_152,
-            sha256: "06523e49ef0c4ad06b33d8d9ce65262be4ae3e49ae32f692fdd5c93dce2b2d27",
+            sha256: "b8508885fca555c5153f4e7f42fd8634f35a143ae457f89f8ae4d54693dad780",
         },
         Chunk {
             path: "",
             npm_path: "",
-            gitee_path: "ovo-1145/wpe-pd2031-bundle-media11/master/wpe-device-bundle.tar.xz.part23",
+            gitee_path: "ovo-1145/wpe-pd2031-bundle-media39/master/wpe-device-bundle.tar.xz.part23",
             size: 2_097_152,
-            sha256: "d954731896b2087dfe5f742ce03e7fda73cfa363a7f57f1acaa462ed94ded51d",
+            sha256: "f826923e4e7599653f4bd77a7acf92d67d5e8815a4f8a91a78485f287a36f71d",
         },
         Chunk {
             path: "",
             npm_path: "",
-            gitee_path: "ovo-1145/wpe-pd2031-bundle-media11/master/wpe-device-bundle.tar.xz.part24",
-            size: 536_588,
-            sha256: "8ed278bea19442fc4e6229ee20da37cef880a51d227675f47ef0b2e3c8dbb865",
+            gitee_path: "ovo-1145/wpe-pd2031-bundle-media39/master/wpe-device-bundle.tar.xz.part24",
+            size: 532_992,
+            sha256: "b32c490e5e8ae72b17c75fd560fe58a4eab4edf831e168a559f716e9362d6012",
         },
     ],
 };
@@ -1570,22 +1570,15 @@ pub fn browser_env(root: &Path) -> Result<Vec<(String, String)>> {
     // wants netd, which recovery has not got) and the bundle's
     // CA store for TLS.
     env.push(("WPE_DNS_SHIM".into(), "1".into()));
-    // media36: the bundle's tinyalsasink calls pcm_writei
-    // (nm-verified), whose kernel copy into AFE SRAM panicked
-    // PD2031 in media24-28. Rank it out of autoaudiosink until
-    // the bundle sink is rebuilt on PCM_MMAP; browser stays
-    // silent rather than risking a kernel panic on video.
-    // media38 re-checked routing browser PCM through the
-    // HAL-write helper (FIFO to audio-probe) without a bundle
-    // rebuild: not feasible env-only. The bundle's sole
-    // Audio/Sink factory is tinyalsasink; fdsink/appsink are
-    // plain Sink klass, which autoaudiosink never selects, and
-    // WebKit's playbin audio-sink is not env-settable. Browser
-    // sound needs the bundle sink rebuilt (HAL write or mmap).
-    env.push((
-        "GST_PLUGIN_FEATURE_RANK".into(),
-        "tinyalsasink:0".into(),
-    ));
+    // media39: the bundle's tinyalsasink is rebuilt on
+    // PCM_MMAP (pcm_open flags 4 -> 5 in libgsttinyalsa.so),
+    // so pcm_writei takes tinyalsa's mmap_transfer branch
+    // instead of the WRITEI ioctl whose kernel copy into AFE
+    // SRAM panicked PD2031 in media24-28. The media36 rank-out
+    // (tinyalsasink:0, browser silent) is therefore gone and
+    // autoaudiosink may select it again. Consumption still
+    // depends on the AFE/DMA actually running; if the ring
+    // never drains the sink stalls rather than panicking.
     env.push(("SSL_CERT_FILE".into(), root.join("etc/ssl/certs/ca-certificates.crt").display().to_string()));
     Ok(env)
 }
@@ -3368,14 +3361,14 @@ mod tests {
         let chunk = Chunk {
             path: "",
             npm_path: "",
-            gitee_path: "ovo/wpe-pd2031-bundle-media11/master/wpe-device-bundle.tar.xz.part00",
+            gitee_path: "ovo/wpe-pd2031-bundle-media39/master/wpe-device-bundle.tar.xz.part00",
             size: 10_173_648,
             sha256: sha(0xee),
         };
         let gitee = MIRRORS.iter().find(|mirror| mirror.name == "gitee").expect("mirror stands");
         assert_eq!(
             gitee.url_for(&chunk).as_deref(),
-            Some("https://gitee.com/ovo/wpe-pd2031-bundle-media11/raw/master/wpe-device-bundle.tar.xz.part00")
+            Some("https://gitee.com/ovo/wpe-pd2031-bundle-media39/raw/master/wpe-device-bundle.tar.xz.part00")
         );
         // A path missing its branch/file serves nothing.
         let short = Chunk { gitee_path: "ovo/repo", ..chunk };
