@@ -507,6 +507,7 @@ pub enum Action {
     MusicNext,
     /// Play the previous song in the list, wrapping at the start.
     MusicPrev,
+    MusicOnlinePage(i32),
     /// Show this face of the tasks page: the processes, or the performance.
     TasksFace(TasksFace),
     /// End the application at this place on the processes face. Nothing is

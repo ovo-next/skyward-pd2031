@@ -62,7 +62,7 @@ pub enum Source {
 impl Source {
     pub fn label(self) -> &'static str {
         match self {
-            Source::Netease => "网易云",
+            Source::Netease => "GD音乐台",
         }
     }
     fn tag(self) -> &'static str {
@@ -152,26 +152,53 @@ fn get_text(agent: &ureq::Agent, url: &str, what: &str) -> Result<String> {
     Ok(body)
 }
 
-/// Search NetEase for completely free songs. An empty query
-/// browses a popular shelf so the page is never blank. Hits
-/// that are VIP, paid or unplayable are filtered out in
-/// [`parse_netease`], so an empty answer can also mean
-/// "everything found was paid" — the UI says so.
+/// Search the GD Studio unofficial aggregator (media45, ovo:
+/// completely free, unofficial source). No account, no cookie;
+/// two pages of fifty so the list is not the eighteen free
+/// leftovers the official NetEase filter left. Domestic
+/// reachability is unverified until the device confirms it.
 pub fn search(agent: &ureq::Agent, query: &str) -> Result<Vec<OnlineSong>> {
-    let q = if query.trim().is_empty() {
-        "流行歌曲"
-    } else {
-        query.trim()
-    };
-    // Ask for more than the list shows: the free filter below
-    // throws the paid hits away, and a page of twenty can
-    // leave only a handful of free songs standing.
-    let url = format!(
-        "https://music.163.com/api/cloudsearch/pc?s={}&type=1&offset=0&limit=50",
-        encode(q)
-    );
-    let body = get_text(agent, &url, "网易云搜索")?;
-    parse_netease(&body)
+    let q = if query.trim().is_empty() { "流行歌曲" } else { query.trim() };
+    let mut out: Vec<OnlineSong> = Vec::new();
+    for page in 1..=2 {
+        let url = format!(
+            "https://music-api.gdstudio.xyz/api.php?types=search&source=netease&name={}&count=50&pages={page}",
+            encode(q)
+        );
+        let body = get_text(agent, &url, "GD音乐台搜索")?;
+        for song in parse_gd(&body)? {
+            if !out.iter().any(|s| s.id == song.id) { out.push(song); }
+        }
+        if out.len() >= 100 { break; }
+    }
+    Ok(out)
+}
+
+/// GD search answer: a bare array of
+/// {id,name,artist:[..],album,source}. No fee/privilege
+/// fields and no paid filter: the aggregator hands out full
+/// stream addresses, which is the point of the unofficial
+/// source. Duration is not carried; the player learns it
+/// from the stream.
+fn parse_gd(body: &str) -> Result<Vec<OnlineSong>> {
+    let answer: serde_json::Value =
+        serde_json::from_str(body).context("parse GD音乐台搜索 answer")?;
+    let list = answer.as_array().context("GD音乐台搜索 answer is not an array")?;
+    Ok(list.iter().filter_map(|hit| {
+        let id = field(hit, "id").filter(|id| !id.is_empty())?;
+        let artists = hit.get("artist").and_then(|v| v.as_array())
+            .map(|people| people.iter().filter_map(|p| p.as_str().map(str::to_string)
+                .or_else(|| field(p, "name"))).collect::<Vec<_>>().join(" / "))
+            .unwrap_or_default();
+        Some(OnlineSong {
+            title: field(hit, "name")?,
+            artist: artists,
+            album: field(hit, "album").unwrap_or_default(),
+            dur_sec: 0,
+            source: Source::Netease,
+            id,
+        })
+    }).collect())
 }
 
 /// Whether a search hit is completely free to play in full:
@@ -243,17 +270,19 @@ fn parse_netease(body: &str) -> Result<Vec<OnlineSong>> {
         .collect())
 }
 
-/// The outer stream address for a NetEase song id: it
-/// redirects to the mp3 itself. The id came out of the
-/// search answer (or a pseudo-path), so it must be digits
-/// before it is put in an address.
-fn netease_stream_url(id: &str) -> Result<String> {
+/// Ask GD for the full stream address (types=url, 320k).
+fn gd_stream_url(agent: &ureq::Agent, id: &str) -> Result<String> {
     if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
-        bail!("网易云 song id is not a number: {id}");
+        bail!("GD song id is not a number: {id}");
     }
-    Ok(format!(
-        "https://music.163.com/song/media/outer/url?id={id}.mp3"
-    ))
+    let ask = format!(
+        "https://music-api.gdstudio.xyz/api.php?types=url&source=netease&id={id}&br=320"
+    );
+    let body = get_text(agent, &ask, "GD音乐台取流")?;
+    let answer: serde_json::Value =
+        serde_json::from_str(&body).context("parse GD音乐台取流 answer")?;
+    field(&answer, "url").filter(|u| u.starts_with("http"))
+        .context("GD音乐台取流 answer has no url")
 }
 
 /// Resolve `song` to a stream address and prove it is the
@@ -262,7 +291,7 @@ fn netease_stream_url(id: &str) -> Result<String> {
 /// probe is the guard against rights changing since.
 pub fn resolve(agent: &ureq::Agent, song: &OnlineSong) -> Result<Resolved> {
     let url = match song.source {
-        Source::Netease => netease_stream_url(&song.id)?,
+        Source::Netease => gd_stream_url(agent, &song.id)?,
     };
     match probe_total(agent, &url) {
         Ok(total) if is_trial(total, song.dur_sec) => Ok(Resolved::Trial(format!(
@@ -430,64 +459,18 @@ mod tests {
     }
 
     #[test]
-    fn netease_lists_only_completely_free_songs() {
-        // The cloudsearch shape: fee 0/8 with privilege.pl > 0
-        // is listed; VIP (fee 1), unplayable (pl 0) and a hit
-        // with no privilege block at all are not, however
-        // famous the song.
-        let body = r#"{"code":200,"result":{"songCount":6,"songs":[
-            {"id":387516,"name":"100种生活","fee":0,"dt":287499,
-             "ar":[{"name":"卢广仲"}],"al":{"name":"100种生活"},
-             "privilege":{"pl":320000,"fee":0}},
-            {"id":2,"name":"低音质免费","fee":8,"dt":187000,
-             "ar":[{"name":"甲"},{"name":"乙"}],"al":{"name":"专辑"},
-             "privilege":{"pl":128000}},
-            {"id":3,"name":"VIP歌","fee":1,"dt":269000,
-             "ar":[{"name":"周杰伦"}],"al":{"name":"叶惠美"},
-             "privilege":{"pl":320000}},
-            {"id":4,"name":"没版权","fee":0,"dt":200000,
-             "ar":[{"name":"丙"}],"al":{"name":""},
-             "privilege":{"pl":0}},
-            {"id":5,"name":"无privilege","fee":0,"dt":200000,
-             "ar":[{"name":"丁"}],"al":{"name":""}},
-            {"id":6,"fee":0,"dt":200000,"ar":[],"al":{},
-             "privilege":{"pl":128000}}]}}"#;
-        let songs = parse_netease(body).unwrap();
+    fn gd_lists_everything_with_artists_joined() {
+        let body = r#"[{"id":"387516","name":"100种生活",
+             "artist":["卢广仲"],"album":"100种生活","source":"netease"},
+            {"id":2,"name":"合唱","artist":["甲","乙"],"album":"",
+             "source":"netease"},
+            {"name":"无id","artist":[],"album":""}]"#;
+        let songs = parse_gd(body).unwrap();
         assert_eq!(songs.len(), 2);
-        assert_eq!(songs[0].title, "100种生活");
-        assert_eq!(songs[0].artist, "卢广仲");
-        assert_eq!(songs[0].album, "100种生活");
-        // 287499 ms rounds to 287 s, not 288 and not 287.499.
-        assert_eq!(songs[0].dur_sec, 287);
         assert_eq!(songs[0].path(), "netease:387516");
-        assert_eq!(songs[0].source.label(), "网易云");
-        // fee 8 (free, lower quality) is listed, artists joined.
-        assert_eq!(songs[1].title, "低音质免费");
+        assert_eq!(songs[0].source.label(), "GD音乐台");
         assert_eq!(songs[1].artist, "甲 / 乙");
-        assert_eq!(songs[1].dur_sec, 187);
-    }
-
-    #[test]
-    fn netease_all_paid_is_empty_not_an_error() {
-        let body = r#"{"code":200,"result":{"songs":[
-            {"id":3,"name":"VIP歌","fee":1,"dt":269000,
-             "ar":[{"name":"周杰伦"}],"al":{"name":"叶惠美"},
-             "privilege":{"pl":320000}}]}}"#;
-        assert!(parse_netease(body).unwrap().is_empty());
-        // A refused search, though, says its code out loud.
-        assert!(parse_netease(r#"{"code":-460,"result":{}}"#).is_err());
-        assert!(parse_netease(r#"{"code":200}"#).is_err());
-    }
-
-    #[test]
-    fn netease_stream_url_needs_a_numeric_id() {
-        assert_eq!(
-            netease_stream_url("387516").unwrap(),
-            "https://music.163.com/song/media/outer/url?id=387516.mp3"
-        );
-        assert!(netease_stream_url("").is_err());
-        assert!(netease_stream_url("387516&x=1").is_err());
-        assert!(netease_stream_url("MUSIC_118990").is_err());
+        assert!(parse_gd(r#"{"code":200}"#).is_err());
     }
 
     #[test]

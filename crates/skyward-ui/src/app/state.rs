@@ -378,6 +378,11 @@ pub struct State {
     /// Online search results, and what the online shelf says
     /// about them (searching, failed, source credit).
     pub music_online: Vec<MusicSong>,
+    /// The queue prev/next walk: the list the playing song
+    /// was picked from (local or online), media45.
+    pub music_queue: Vec<MusicSong>,
+    /// Online list page (rows shown a screen at a time).
+    pub music_online_page: usize,
     pub music_online_status: String,
     /// The online search words, typed on the player's keyboard.
     pub music_query: Line,
@@ -598,6 +603,8 @@ impl Default for State {
             music_current: None,
             music_playing: false,
             music_online: Vec::new(),
+            music_queue: Vec::new(),
+            music_online_page: 0,
             music_online_status: String::new(),
             music_query: Line::default(),
             music_pos_sec: 0,

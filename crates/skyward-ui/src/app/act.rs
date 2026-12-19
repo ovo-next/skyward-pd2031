@@ -103,7 +103,7 @@ impl App {
                     && self.state.music_online_status.is_empty()
                 {
                     self.state.music_online_status =
-                        "正在搜索网易云免费音乐…".to_string();
+                        "正在搜索 GD音乐台（非官方免费源）…".to_string();
                     return vec![Effect::MusicSearch(
                         self.state.music_query.to_string(),
                     )];
@@ -111,26 +111,28 @@ impl App {
             }
             Action::MusicOnlinePick(at) => {
                 if let Some(song) = self.state.music_online.get(at).cloned() {
-                    // The playing face and next/prev work on
-                    // music_songs; the online song joins it.
-                    let at = match self
-                        .state
-                        .music_songs
-                        .iter()
-                        .position(|s| s.path == song.path)
-                    {
-                        Some(at) => at,
-                        None => {
-                            self.state.music_songs.push(song);
-                            self.state.music_songs.len() - 1
-                        }
-                    };
-                    return self.act(Action::MusicPick(at), now);
+                    // Queue = the online list, so prev/next walk
+                    // it instead of the local songs (media45;
+                    // before, next wrapped into local/same).
+                    self.state.music_queue = self.state.music_online.clone();
+                    self.state.music_current = Some(at);
+                    self.state.music_playing = true;
+                    self.state.music_pos_sec = 0;
+                    self.state.music_dur_sec = song.dur_sec;
+                    self.state.music_face = MusicFace::Play;
+                    self.refresh();
+                    return vec![Effect::MusicPlay(song.path)];
                 }
+            }
+            Action::MusicOnlinePage(delta) => {
+                let page = self.state.music_online_page as i32 + delta;
+                self.state.music_online_page = page.max(0) as usize;
+                self.refresh();
             }
             Action::MusicPick(at) => {
                 if let Some(song) = self.state.music_songs.get(at) {
                     let path = song.path.clone();
+                    self.state.music_queue = self.state.music_songs.clone();
                     self.state.music_current = Some(at);
                     self.state.music_playing = true;
                     self.state.music_pos_sec = 0;
@@ -150,7 +152,7 @@ impl App {
                 }
             }
             Action::MusicNext | Action::MusicPrev => {
-                let count = self.state.music_songs.len();
+                let count = self.state.music_queue.len();
                 if count > 0 {
                     let at = match self.state.music_current {
                         Some(cur) if action == Action::MusicNext => {
@@ -159,7 +161,15 @@ impl App {
                         Some(cur) => (cur + count - 1) % count,
                         None => 0,
                     };
-                    return self.act(Action::MusicPick(at), now);
+                    if let Some(song) = self.state.music_queue.get(at).cloned() {
+                        self.state.music_current = Some(at);
+                        self.state.music_playing = true;
+                        self.state.music_pos_sec = 0;
+                        self.state.music_dur_sec = song.dur_sec;
+                        self.state.music_face = MusicFace::Play;
+                        self.refresh();
+                        return vec![Effect::MusicPlay(song.path)];
+                    }
                 }
             }
             Action::TasksFace(face) => {
@@ -1526,7 +1536,7 @@ impl App {
                     if self.state.music_filter == MusicFilter::Online =>
                 {
                     self.state.music_online_status =
-                        "正在搜索网易云免费音乐…".to_string();
+                        "正在搜索 GD音乐台（非官方免费源）…".to_string();
                     self.refresh();
                     return vec![Effect::MusicSearch(
                         self.state.music_query.to_string(),

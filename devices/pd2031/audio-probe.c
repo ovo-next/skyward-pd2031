@@ -3255,52 +3255,52 @@ static void tfa_bind_retry(void) {
  * kFwNeedles before media44, so it was never staged where
  * request_firmware looks (/lib/firmware). Stage explicitly
  * from every plausible vendor location, log what exists. */
-static void tfa_cnt_stage(void) {
-    static const char *const dirs[] = {
-        "/vendor/firmware", "/vendor/etc/firmware", "/odm/firmware",
-        "/odm/etc/firmware", "/system/etc/firmware",
-        "/system_ext/etc/firmware", "/product/etc/firmware", NULL
-    };
-    int found = 0, staged = 0;
-    mkdir("/lib/firmware", 0755);
-    for (int d = 0; dirs[d]; d++) {
-        ap_dir *dir = ap_opendir(dirs[d]);
-        if (!dir) continue;
-        struct dirent *e;
-        while ((e = ap_readdir(dir)) != NULL) {
-            if (!name_has(e->d_name, "tfa98") &&
-                !strcasestr(e->d_name, ".cnt"))
-                continue;
-            char src[1024], dst[1024];
-            snprintf(src, sizeof(src), "%s/%s", dirs[d], e->d_name);
-            struct stat st;
-            if (stat(src, &st) != 0 || !S_ISREG(st.st_mode)) continue;
-            found++;
-            snprintf(dst, sizeof(dst), "/lib/firmware/%s", e->d_name);
-            if (exists_path(dst)) {
-                logf_("tfa44 cnt %s (%lld B) already at %s", src,
-                      (long long)st.st_size, dst);
-                continue;
-            }
-            if (symlink(src, dst) == 0) {
-                logf_("tfa44 cnt symlink %s -> %s (%lld B) OK", dst,
-                      src, (long long)st.st_size);
-                staged++;
-            } else if (copy_file_bounded(src, dst) == 0) {
-                logf_("tfa44 cnt copy %s -> %s (%lld B) OK", src, dst,
-                      (long long)st.st_size);
-                staged++;
-            } else {
-                logf_("tfa44 cnt stage %s FAILED errno=%d %s", src,
-                      errno, strerror(errno));
-            }
-        }
-        ap_closedir(dir);
+
+static int g_cnt_found, g_cnt_staged;
+static void tfa_cnt_walk(const char *path, int depth) {
+    if (depth > 5 || g_cnt_found > 20) return;
+    ap_dir *dir = ap_opendir(path);
+    if (!dir) return;
+    struct dirent *e;
+    while ((e = ap_readdir(dir)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        char full[1024];
+        snprintf(full, sizeof(full), "%s/%s", path, e->d_name);
+        struct stat st;
+        if (lstat(full, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) { tfa_cnt_walk(full, depth + 1); continue; }
+        if (!S_ISREG(st.st_mode)) continue;
+        if (!name_has(e->d_name, "tfa98") &&
+            !strcasestr(e->d_name, ".cnt")) continue;
+        g_cnt_found++;
+        char dst[1024];
+        snprintf(dst, sizeof(dst), "/lib/firmware/%s", e->d_name);
+        logf_("tfa45 cnt hit %s (%lld B)", full, (long long)st.st_size);
+        if (exists_path(dst)) continue;
+        if (symlink(full, dst) == 0 || copy_file_bounded(full, dst) == 0)
+            g_cnt_staged++;
+        else
+            logf_("tfa45 cnt stage %s FAILED errno=%d %s", full,
+                  errno, strerror(errno));
     }
+    ap_closedir(dir);
+}
+static void tfa_cnt_stage(void) {
+    /* media45: found=0 in the firmware dirs (media44 log), so
+     * walk the mounted partitions recursively (depth 5,
+     * bounded) for any .cnt / tfa98 file and log every hit. */
+    static const char *const dirs[] = {
+        "/vendor", "/odm", "/system", "/product", "/mnt/vendor",
+        "/mnt/system", NULL
+    };
+    g_cnt_found = 0; g_cnt_staged = 0;
+    mkdir("/lib/firmware", 0755);
+    for (int d = 0; dirs[d]; d++) tfa_cnt_walk(dirs[d], 0);
+    int found = g_cnt_found, staged = g_cnt_staged;
     char cur[512] = {0};
     read_first_line("/sys/module/firmware_class/parameters/path",
                     cur, sizeof(cur));
-    logf_("tfa44 cnt found=%d staged=%d firmware_class_path='%s'",
+    logf_("tfa45 cnt found=%d staged=%d firmware_class_path='%s'",
           found, staged, cur);
 }
 
@@ -5424,33 +5424,44 @@ static int play_file(const char *path, unsigned start_sec,
          * song continues. Marker first so a stop/seek/track
          * switch never replays the matrix. */
         int rc = 0;
-        if (access("/tmp/skyward-matrix44-done", F_OK) != 0 &&
-            !env_off("WPE_AUDIO_MATRIX44")) {
-            int mfd = open("/tmp/skyward-matrix44-done",
+        if (access("/tmp/skyward-matrix45-done", F_OK) != 0 &&
+            !env_off("WPE_AUDIO_MATRIX45")) {
+            int mfd = open("/tmp/skyward-matrix45-done",
                            O_WRONLY | O_CREAT | O_TRUNC, 0644);
             if (mfd >= 0) close(mfd);
             static const char *const seg_names[] = {
-                "baseline-both", "smartpa-toggle",
-                "extamp-hplhpr-toggle", "i2s3-only", "adda-only",
-                "both-hwgain-boost", "smartpa-toggle2", NULL
+                "baseline", "swdsp-smartpa-on", "mono-bypass",
+                "chip-selector-1", "cnt-stage-smartpa",
+                "smartpa-toggle", NULL
             };
-            logf_("MATRIX44 begin: 7 segments x ~4s song, LISTEN "
+            logf_("MATRIX45 begin: 6 segments x ~4s song, LISTEN "
                   "and note the second sound starts (if any)");
             for (int seg = 0; seg_names[seg] && !g_play_stop; seg++) {
-                if (seg == 1 || seg == 6) amp_toggle_smartpa();
-                else if (seg == 2) amp_toggle_extamp_hplhpr();
-                else if (seg == 3) amp_route_mode_live(2);
-                else if (seg == 4) amp_route_mode_live(1);
-                else if (seg == 5) {
-                    amp_route_mode_live(0);
-                    amp_hw_gain_boost();
-                }
-                logf_("MATRIX44 seg%d/7 %s LISTEN elapsed_ms=%lld",
+                if (seg == 1) {
+                    struct mixer *mx = mixer_open_card();
+                    if (mx) { ctl_force_put(mx,
+                        "swdsp_smartpa_process_enable", "1");
+                        mixer_close(mx); }
+                } else if (seg == 2) {
+                    struct mixer *mx = mixer_open_card();
+                    if (mx) { ctl_force_put(mx, "mono Profile",
+                        "dsp_bypass_P"); mixer_close(mx); }
+                } else if (seg == 3) {
+                    struct mixer *mx = mixer_open_card();
+                    if (mx) { ctl_force_put(mx, "TFA_CHIP_SELECTOR",
+                        "1"); mixer_close(mx); }
+                    amp_toggle_smartpa();
+                } else if (seg == 4) {
+                    tfa_cnt_stage();
+                    amp_toggle_smartpa();
+                    tfa_state_dump("post-cnt-stage");
+                } else if (seg == 5) amp_toggle_smartpa();
+                logf_("MATRIX45 seg%d/6 %s LISTEN elapsed_ms=%lld",
                       seg + 1, seg_names[seg], elapsed_ms());
                 g_seg_budget = (unsigned long long)out.rate * 4;
                 rc = play_stream_loop(&d, &pw, start_sec, &dur_sec);
                 g_seg_budget = 0;
-                logf_("MATRIX44 seg%d/7 %s done rc=%d elapsed_ms=%lld",
+                logf_("MATRIX45 seg%d/6 %s done rc=%d elapsed_ms=%lld",
                       seg + 1, seg_names[seg], rc, elapsed_ms());
                 if (seg == 1) tfa_state_dump("post-smartpa-toggle");
                 if (rc == -1) break;
@@ -5458,8 +5469,8 @@ static int play_file(const char *path, unsigned start_sec,
             }
             amp_hw_gain_restore();
             amp_route_mode_live(0);
-            tfa_state_dump("post-matrix44");
-            logf_("MATRIX44 end rc=%d -- song continues in restored "
+            tfa_state_dump("post-matrix45");
+            logf_("MATRIX45 end rc=%d -- song continues in restored "
                   "both-route state; if a segment was audible, "
                   "report its number", rc);
             if (g_play_stop) {

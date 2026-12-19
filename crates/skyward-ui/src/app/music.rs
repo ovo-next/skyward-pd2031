@@ -99,23 +99,23 @@ impl super::App {
     pub fn music_now_playing(&mut self, song: MusicSong) {
         let at = match self
             .state
-            .music_songs
+            .music_queue
             .iter()
             .position(|s| s.path == song.path)
         {
             Some(at) => {
-                self.state.music_songs[at] = song;
+                self.state.music_queue[at] = song;
                 at
             }
             None => {
-                self.state.music_songs.push(song);
-                self.state.music_songs.len() - 1
+                self.state.music_queue.push(song);
+                self.state.music_queue.len() - 1
             }
         };
         self.state.music_current = Some(at);
         self.state.music_playing = true;
         self.state.music_pos_sec = 0;
-        self.state.music_dur_sec = self.state.music_songs[at].dur_sec;
+        self.state.music_dur_sec = self.state.music_queue[at].dur_sec;
         self.refresh();
     }
 
@@ -123,6 +123,7 @@ impl super::App {
     /// as the status line).
     pub fn set_music_online(&mut self, songs: Vec<MusicSong>, status: String) {
         self.state.music_online = songs;
+        self.state.music_online_page = 0;
         self.state.music_online_status = status;
         self.refresh();
     }

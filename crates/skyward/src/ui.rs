@@ -3583,7 +3583,7 @@ impl Pages<'_> {
                     let source = found
                         .first()
                         .map(|s| s.source.label())
-                        .unwrap_or("网易云");
+                        .unwrap_or("GD音乐台");
                     let songs: Vec<MusicSong> = found
                         .into_iter()
                         .map(|s| MusicSong {
@@ -3604,7 +3604,7 @@ impl Pages<'_> {
                             .to_string()
                     } else {
                         format!(
-                            "{} 首 · {}免费音乐（已过滤 VIP/试听），点播在线流",
+                            "{} 首 · {}非官方免费源，点播在线流",
                             songs.len(),
                             source
                         )

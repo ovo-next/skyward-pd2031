@@ -916,8 +916,16 @@ pub fn music(cx: &Ctx) -> Frame {
                 y += m.dp(10.0);
             }
             let kb_top = m.h as f32 - widgets::keyboard_height(t);
-            let row_h = m.dp(52.0);
-            for (at, song) in cx.state.music_online.iter().enumerate() {
+            let row_h = m.dp(46.0);
+            // A screen of rows at a time with prev/next page
+            // buttons under the list (media45: up to 100
+            // results, four visible rows was too few).
+            let per_page = (((kb_top - m.dp(64.0)) - y) / (row_h + m.dp(4.0)))
+                .floor().max(1.0) as usize;
+            let pages = cx.state.music_online.len().div_ceil(per_page).max(1);
+            let page = cx.state.music_online_page.min(pages - 1);
+            for (at, song) in cx.state.music_online.iter().enumerate()
+                .skip(page * per_page).take(per_page) {
                 if y + row_h > kb_top - m.dp(8.0) {
                     break;
                 }
@@ -958,6 +966,22 @@ pub fn music(cx: &Ctx) -> Frame {
                     action: Action::MusicOnlinePick(at),
                 });
                 y += row_h + m.dp(4.0);
+            }
+            if pages > 1 {
+                let label = format!("第 {}/{} 页", page + 1, pages);
+                let lw = c.text_width(&f.body, &label, m.dp(15.0));
+                c.text(&f.body, &label, m.w as f32 / 2.0 - lw / 2.0,
+                       kb_top - m.dp(24.0), m.dp(15.0), t.pal.subtitle, None);
+                for (dx, text, delta) in [(-m.dp(120.0), "上一页", -1),
+                                          (m.dp(120.0), "下一页", 1)] {
+                    let tw = c.text_width(&f.body, text, m.dp(16.0));
+                    let x = m.w as f32 / 2.0 + dx - tw / 2.0;
+                    c.text(&f.body, text, x, kb_top - m.dp(24.0),
+                           m.dp(16.0), t.pal.text, None);
+                    out.push(Hit { rect: Rect::new(x - m.dp(16.0),
+                        kb_top - m.dp(52.0), tw + m.dp(32.0), m.dp(48.0)),
+                        action: Action::MusicOnlinePage(delta) });
+                }
             }
             let (_, bar) = keyboard_hits(&mut c, t, f, cx.state, "搜索", &mut out);
             pinyin_bar = bar;
