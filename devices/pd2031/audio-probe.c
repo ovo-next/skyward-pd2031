@@ -1,4 +1,25 @@
-/* media42: media41 MATRIX all 10 variants consumes=no (asmoday log;
+/* media44: media43 log (asmoday_1_owqf) DMA truly consumes
+ * (hw_ptr 311836, 6.5 s realtime), speaker ctls at target,
+ * ADDA_DL_GAIN max, still silent. Kernel strings: vivo own
+ * sound/soc/vivo/tfa9894/tfa98xx.c, config tfa98xx_PD2031.cnt,
+ * SmartPA boot_init, smart_pa_switch_enable gates startup/
+ * hw_params/set_fmt/set_dai_sysclk/mute, debugfs FW_debug +
+ * fw_state/dsp_state, put_switch_mixer/mi2s_clk_enable logs.
+ * BUG: kFwNeedles never matched tfa98xx*.cnt, so the container
+ * was never staged into /lib/firmware; boot_init at probe time
+ * (vendor unmounted) plausibly failed the load and the amp
+ * stayed in powerdown, and media41 skip-at-target meant the
+ * SmartPA put handler never re-ran on play. media44: stage
+ * .cnt explicitly (boot + play), full mixer inventory tail
+ * (media43 showed only 220/495, speaker ctls beyond idx307
+ * unseen), tfa i2c/debugfs/dmesg state dump, and a one-boot
+ * 7-segment audible matrix on the consuming stream (baseline,
+ * SmartPA toggle, ExtAmp+HPL/HPR toggle, I2S3-only, ADDA-only,
+ * HW-Gain boost, SmartPA toggle again), ~4 s song each, judged
+ * by ovo hearing + MATRIX44 log timestamps. No HAL, no
+ * pcm_writei, no boot beep.
+ *
+ * media42: media41 MATRIX all 10 variants consumes=no (asmoday log;
  * recovery log only carries boot probe, player logs go to asmoday).
  * ADSP firmware load rejected: no firmware file in vendor, LK is
  * loader, DT load/sysram injection would run unloaded TCM.
@@ -284,7 +305,7 @@ static const char *const kKoNeedles[] = {
 };
 static const char *const kFwNeedles[] = {
     "audio", "scp", "adsp", "codec", "rt5509", "dsp", "afe",
-    "mt6359", "smartpa", NULL
+    "mt6359", "smartpa", "tfa98", ".cnt", NULL
 };
 
 /* Run fn in a forked child; kill after timeout_ms. Returns child exit
@@ -2555,20 +2576,44 @@ static void mixer_dump_and_route(void) {
         static const char *const needles[] = {
             "clock", "power", "afe", "adda", "i2s", "dl1", "dl12",
             "dsp_", "smartpa", "mi2s", "hpl", "hpr", "mono",
-            "gain", "volume", "mute", "switch", NULL};
+            "gain", "volume", "mute", "switch", "speaker", "amp",
+            "tfa", "profile", "vstep", "loud", "ext_", "class",
+            "receiver", "earpiece", "headphone", "lineout", "pga",
+            NULL};
         int shown = 0;
-        for (unsigned i = 0; i < n && shown < 220; i++) {
+        /* media44: no 220 cap -- media43 inventory stopped at
+         * ctl[307] of 495, exactly where the speaker/amp ctls
+         * live. Enum options + int range included. */
+        for (unsigned i = 0; i < n; i++) {
             struct mixer_ctl *ctl = mixer_get_ctl(mx, i);
             if (!ctl) continue;
             const char *name = mixer_ctl_get_name(ctl);
             if (!name || !contains_any(name, needles)) continue;
-            logf_("mixer42 ctl[%u] '%s' type=%s val=%d", i, name,
-                  mixer_ctl_get_type_string(ctl),
-                  mixer_ctl_get_num_values(ctl) ?
-                      mixer_ctl_get_value(ctl, 0) : -1);
+            int v = mixer_ctl_get_num_values(ctl) ?
+                        mixer_ctl_get_value(ctl, 0) : -1;
+            if (mixer_ctl_get_type(ctl) == MIXER_CTL_TYPE_ENUM) {
+                char enums[192] = {0};
+                for (unsigned k = 0; k < 8; k++) {
+                    const char *e = mixer_ctl_get_enum_string(ctl, k);
+                    if (!e) break;
+                    strncat(enums, k ? "|" : "",
+                            sizeof(enums) - strlen(enums) - 1);
+                    strncat(enums, e,
+                            sizeof(enums) - strlen(enums) - 1);
+                }
+                logf_("mixer44 ctl[%u] '%s' type=ENUM val=%d enums=%s",
+                      i, name, v, enums);
+            } else if (mixer_ctl_get_type(ctl) == MIXER_CTL_TYPE_INT) {
+                logf_("mixer44 ctl[%u] '%s' type=INT val=%d range=%d..%d",
+                      i, name, v, mixer_ctl_get_range_min(ctl),
+                      mixer_ctl_get_range_max(ctl));
+            } else {
+                logf_("mixer44 ctl[%u] '%s' type=%s val=%d", i, name,
+                      mixer_ctl_get_type_string(ctl), v);
+            }
             shown++;
         }
-        logf_("mixer42 inventory shown=%d of %u ctls", shown, n);
+        logf_("mixer44 inventory shown=%d of %u ctls", shown, n);
     }
     mixer_close(mx);
     logf_("mixer route writes ok=%d (route=%d)", g_route_set, route);
@@ -2585,6 +2630,109 @@ static void route_reapply(void) {
     apply_speaker_route(mx);
     mixer_close(mx);
     logf_("route_reapply done (narrow AFE route)");
+}
+
+
+/* ---- media44 amp re-init helpers (explicit play only) ----------
+ * Force-write a control even when already at target: the vivo
+ * tfa driver's put_switch_mixer / boot_init only runs on a real
+ * put, and media41 skip-at-target meant it never re-ran after
+ * the .cnt became reachable. Toggles are brief (< ring drain
+ * time) so DMA/clock keep running while the amp re-inits. */
+static void ctl_force_put(struct mixer *mx, const char *name,
+                          const char *value) {
+    struct mixer_ctl *c = mixer_get_ctl_by_name(mx, name);
+    if (!c) { logf_("tfa44 ctl '%s' ABSENT", name); return; }
+    int before = mixer_ctl_get_value(c, 0);
+    int rc = mixer_ctl_get_type(c) == MIXER_CTL_TYPE_ENUM
+        ? mixer_ctl_set_enum_by_string(c, value)
+        : mixer_ctl_set_value(c, 0, atoi(value));
+    logf_("tfa44 force '%s' %d->%s rc=%d now=%d", name, before,
+          value, rc, mixer_ctl_get_value(c, 0));
+}
+static struct mixer *mixer_open_card(void) {
+    int card = g_pcm_card >= 0 ? g_pcm_card : 0;
+    struct mixer *mx = mixer_open((unsigned)card);
+    if (!mx) logf_("tfa44 mixer_open(%d) FAILED", card);
+    return mx;
+}
+/* SmartPA off -> MI2S clock on -> SmartPA on: clock present
+ * before amp power-up (kernel: check_Mtp PLL powerdown /
+ * reset_Mtp No Clock), .cnt staged before this runs. */
+static void amp_toggle_smartpa(void) {
+    struct mixer *mx = mixer_open_card();
+    if (!mx) return;
+    ctl_force_put(mx, "SmartPA Switch", "0");
+    usleep(60000);
+    ctl_force_put(mx, "Vivo MI2S Clock", "ON");
+    ctl_force_put(mx, "SmartPA Switch", "1");
+    mixer_close(mx);
+    logf_("tfa44 smartpa toggle done");
+}
+static void amp_toggle_extamp_hplhpr(void) {
+    struct mixer *mx = mixer_open_card();
+    if (!mx) return;
+    ctl_force_put(mx, "Ext_Speaker_Amp Switch", "0");
+    ctl_force_put(mx, "HPL Mux", "Open");
+    ctl_force_put(mx, "HPR Mux", "Open");
+    usleep(60000);
+    ctl_force_put(mx, "HPL Mux", "LoudSPK Playback");
+    ctl_force_put(mx, "HPR Mux", "LoudSPK Playback");
+    ctl_force_put(mx, "Ext_Speaker_Amp Switch", "1");
+    mixer_close(mx);
+    logf_("tfa44 extamp+hpl/hpr toggle done");
+}
+/* Live route-mode switch on the consuming stream: narrow route
+ * clears the other sink's DL1 interconnects. */
+static void amp_route_mode_live(int mode) {
+    g_route_mode = mode;
+    route_reapply();
+    logf_("tfa44 route_mode=%d live (%s)", mode,
+          mode == 1 ? "ADDA-only" : mode == 2 ? "I2S3-only" : "both");
+}
+/* HW Gain 1/2 boost (capped 4x), returns saved values via
+ * out params; restore with amp_hw_gain_restore. */
+static int g_hw_gain_saved[2] = { -1, -1 };
+static void amp_hw_gain_boost(void) {
+    struct mixer *mx = mixer_open_card();
+    if (!mx) return;
+    static const char *const names[2] = { "HW Gain 1", "HW Gain 2" };
+    for (int i = 0; i < 2; i++) {
+        struct mixer_ctl *c = mixer_get_ctl_by_name(mx, names[i]);
+        if (!c) { logf_("tfa44 ctl '%s' ABSENT", names[i]); continue; }
+        int cur = mixer_ctl_get_value(c, 0);
+        int lo = mixer_ctl_get_range_min(c);
+        int hi = mixer_ctl_get_range_max(c);
+        g_hw_gain_saved[i] = cur;
+        long target = (long)cur * 4;
+        if (target > hi) target = hi;
+        if (target <= cur) {
+            logf_("tfa44 '%s' cur=%d range=%d..%d no boost room",
+                  names[i], cur, lo, hi);
+            continue;
+        }
+        int rc = mixer_ctl_set_value(c, 0, (int)target);
+        logf_("tfa44 '%s' %d->%ld (range %d..%d) rc=%d now=%d",
+              names[i], cur, target, lo, hi, rc,
+              mixer_ctl_get_value(c, 0));
+    }
+    mixer_close(mx);
+}
+static void amp_hw_gain_restore(void) {
+    struct mixer *mx = mixer_open_card();
+    if (!mx) return;
+    static const char *const names[2] = { "HW Gain 1", "HW Gain 2" };
+    for (int i = 0; i < 2; i++) {
+        if (g_hw_gain_saved[i] < 0) continue;
+        struct mixer_ctl *c = mixer_get_ctl_by_name(mx, names[i]);
+        if (c) {
+            int rc = mixer_ctl_set_value(c, 0, g_hw_gain_saved[i]);
+            logf_("tfa44 '%s' restored=%d rc=%d", names[i],
+                  g_hw_gain_saved[i], rc);
+        }
+        g_hw_gain_saved[i] = -1;
+    }
+    mixer_close(mx);
 }
 
 /* ---- mmap PCM output (media31): the only sample path ------------
@@ -3097,6 +3245,220 @@ static void tfa_bind_retry(void) {
         }
     }
     ap_closedir(d);
+}
+
+
+/* ---- media44: tfa98xx container staging + amp state dump -------
+ * Kernel (vivo tfa9894 driver) strings: config
+ * tfa98xx_PD2031.cnt, SmartPA boot_init, container_loaded,
+ * debugfs FW_debug/fw_state/dsp_state. The .cnt never matched
+ * kFwNeedles before media44, so it was never staged where
+ * request_firmware looks (/lib/firmware). Stage explicitly
+ * from every plausible vendor location, log what exists. */
+static void tfa_cnt_stage(void) {
+    static const char *const dirs[] = {
+        "/vendor/firmware", "/vendor/etc/firmware", "/odm/firmware",
+        "/odm/etc/firmware", "/system/etc/firmware",
+        "/system_ext/etc/firmware", "/product/etc/firmware", NULL
+    };
+    int found = 0, staged = 0;
+    mkdir("/lib/firmware", 0755);
+    for (int d = 0; dirs[d]; d++) {
+        ap_dir *dir = ap_opendir(dirs[d]);
+        if (!dir) continue;
+        struct dirent *e;
+        while ((e = ap_readdir(dir)) != NULL) {
+            if (!name_has(e->d_name, "tfa98") &&
+                !strcasestr(e->d_name, ".cnt"))
+                continue;
+            char src[1024], dst[1024];
+            snprintf(src, sizeof(src), "%s/%s", dirs[d], e->d_name);
+            struct stat st;
+            if (stat(src, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+            found++;
+            snprintf(dst, sizeof(dst), "/lib/firmware/%s", e->d_name);
+            if (exists_path(dst)) {
+                logf_("tfa44 cnt %s (%lld B) already at %s", src,
+                      (long long)st.st_size, dst);
+                continue;
+            }
+            if (symlink(src, dst) == 0) {
+                logf_("tfa44 cnt symlink %s -> %s (%lld B) OK", dst,
+                      src, (long long)st.st_size);
+                staged++;
+            } else if (copy_file_bounded(src, dst) == 0) {
+                logf_("tfa44 cnt copy %s -> %s (%lld B) OK", src, dst,
+                      (long long)st.st_size);
+                staged++;
+            } else {
+                logf_("tfa44 cnt stage %s FAILED errno=%d %s", src,
+                      errno, strerror(errno));
+            }
+        }
+        ap_closedir(dir);
+    }
+    char cur[512] = {0};
+    read_first_line("/sys/module/firmware_class/parameters/path",
+                    cur, sizeof(cur));
+    logf_("tfa44 cnt found=%d staged=%d firmware_class_path='%s'",
+          found, staged, cur);
+}
+
+/* Last tfa/smartpa dmesg lines (boot_init, load fail, put_switch,
+ * calibration): the amp's own verdict, previously never pulled
+ * at play time. */
+static void tfa_dmesg_tail(const char *label) {
+    static char buf[1 << 20];
+    long n = -1;
+#ifdef SYS_syslog
+    n = syscall(SYS_syslog, 3, buf, (int)sizeof(buf) - 1);
+#endif
+    if (n <= 0) {
+        logf_("tfa44 dmesg[%s] syslog failed errno=%d", label, errno);
+        return;
+    }
+    buf[n] = 0;
+    static const char *const nd[] = { "tfa98", "smartpa", "smart_pa",
+                                      NULL };
+    /* Two passes over a copy: count, then log the last 40. */
+    static char copy[1 << 20];
+    memcpy(copy, buf, (size_t)n + 1);
+    int total = 0;
+    char *save = NULL;
+    for (char *line = strtok_r(copy, "\n", &save); line;
+         line = strtok_r(NULL, "\n", &save))
+        if (contains_any(line, nd)) total++;
+    memcpy(copy, buf, (size_t)n + 1);
+    int idx = 0, logged = 0;
+    save = NULL;
+    for (char *line = strtok_r(copy, "\n", &save); line;
+         line = strtok_r(NULL, "\n", &save)) {
+        if (!contains_any(line, nd)) continue;
+        idx++;
+        if (idx <= total - 40) continue;
+        logf_("tfa44 dmesg[%s]| %.300s", label, line);
+        logged++;
+    }
+    logf_("tfa44 dmesg[%s] tfa_lines=%d logged_last=%d", label,
+          total, logged);
+}
+
+static void tfa_dump_dir(const char *label, const char *path,
+                         int read_vals) {
+    ap_dir *d = ap_opendir(path);
+    if (!d) {
+        logf_("tfa44 [%s] dir %s absent", label, path);
+        return;
+    }
+    struct dirent *e;
+    int shown = 0;
+    while ((e = ap_readdir(d)) != NULL && shown < 40) {
+        if (e->d_name[0] == '.') continue;
+        char full[1024];
+        snprintf(full, sizeof(full), "%s/%s", path, e->d_name);
+        struct stat st;
+        int isdir = stat(full, &st) == 0 && S_ISDIR(st.st_mode);
+        char val[256] = {0};
+        int have = 0;
+        if (read_vals && !isdir &&
+            strcmp(e->d_name, "uevent") != 0 &&
+            strcmp(e->d_name, "modalias") != 0)
+            have = read_first_line(full, val, sizeof(val)) == 0;
+        logf_("tfa44 [%s] %s%s%s%s", label, full, isdir ? "/" : "",
+              have ? " = " : "", have ? val : "");
+        shown++;
+    }
+    ap_closedir(d);
+}
+
+/* debugfs reads run in a forked child: FW_debug semantics are
+ * unknown (register dump vs trigger), a hang must not take the
+ * player with it. Read-only. */
+static const char *g_tfa_label;
+static void tfa_debugfs_child(void) {
+    const char *label = g_tfa_label;
+    static const char *const roots[] = {
+        "/sys/kernel/debug/tfa98xx", "/sys/kernel/debug/tfa9894",
+        "/sys/kernel/debug/smartpa", NULL
+    };
+    for (int i = 0; roots[i]; i++)
+        if (exists_path(roots[i])) tfa_dump_dir(label, roots[i], 1);
+    ap_dir *d = ap_opendir("/sys/kernel/debug");
+    if (d) {
+        struct dirent *e;
+        while ((e = ap_readdir(d)) != NULL) {
+            if (name_has(e->d_name, "tfa") ||
+                name_has(e->d_name, "smartpa") ||
+                name_has(e->d_name, "FW_debug")) {
+                char full[1024];
+                snprintf(full, sizeof(full), "/sys/kernel/debug/%s",
+                         e->d_name);
+                struct stat st;
+                if (stat(full, &st) == 0 && S_ISDIR(st.st_mode))
+                    tfa_dump_dir(label, full, 1);
+                else {
+                    char val[512] = {0};
+                    int have = read_first_line(full, val,
+                                               sizeof(val)) == 0;
+                    logf_("tfa44 [%s] %s%s%s", label, full,
+                          have ? " = " : "", have ? val : "");
+                }
+            }
+        }
+        ap_closedir(d);
+    }
+    /* ASoC codec debugfs: per-codec dirs carry DAPM/reg state. */
+    d = ap_opendir("/sys/kernel/debug/asoc");
+    if (d) {
+        struct dirent *e;
+        while ((e = ap_readdir(d)) != NULL) {
+            if (!name_has(e->d_name, "tfa") &&
+                !name_has(e->d_name, "smartpa") &&
+                !name_has(e->d_name, "mt6359") &&
+                !name_has(e->d_name, "mt6853"))
+                continue;
+            char full[1024];
+            snprintf(full, sizeof(full), "/sys/kernel/debug/asoc/%s",
+                     e->d_name);
+            struct stat st;
+            if (stat(full, &st) == 0 && S_ISDIR(st.st_mode))
+                tfa_dump_dir(label, full, 1);
+        }
+        ap_closedir(d);
+    }
+}
+
+static void tfa_state_dump(const char *label) {
+    /* i2c amp device attrs. */
+    ap_dir *d = ap_opendir("/sys/bus/i2c/devices");
+    if (d) {
+        struct dirent *e;
+        while ((e = ap_readdir(d)) != NULL) {
+            if (e->d_name[0] == '.') continue;
+            char path[1024], name[128] = {0};
+            snprintf(path, sizeof(path),
+                     "/sys/bus/i2c/devices/%s/name", e->d_name);
+            read_first_line(path, name, sizeof(name));
+            if (!name_has(name, "tfa98") && !name_has(name, "speaker"))
+                continue;
+            char link[512] = {0};
+            snprintf(path, sizeof(path),
+                     "/sys/bus/i2c/devices/%s/driver", e->d_name);
+            ssize_t ln = readlink(path, link, sizeof(link) - 1);
+            if (ln > 0) link[ln] = 0;
+            logf_("tfa44 [%s] i2c %s name=%s driver=%s", label,
+                  e->d_name, name, ln > 0 ? link : "NONE");
+            snprintf(path, sizeof(path), "/sys/bus/i2c/devices/%s",
+                     e->d_name);
+            tfa_dump_dir(label, path, 1);
+        }
+        ap_closedir(d);
+    }
+    g_tfa_label = label;
+    fork_timeout("tfa44-debugfs", tfa_debugfs_child, 3000);
+    dump_file("/proc/asound/card0/pcm0p/sub0/status", 12);
+    dump_file("/proc/asound/card0/pcm0p/sub0/hw_params", 12);
+    tfa_dmesg_tail(label);
 }
 
 /* ---- media36: HAL route bring-up --------------------------------
@@ -4490,6 +4852,9 @@ static void play_pos_write(unsigned pos_sec, unsigned dur_sec) {
  * mmap: committed to the ring) -- never by decode position, so
  * the bar cannot race ahead of consumption or sit at 0:00
  * while frames are being taken. */
+/* media44: segment budget for the audible matrix; 0 = whole
+ * song. Loop returns 2 when the budget is spent (not EOF). */
+static unsigned long long g_seg_budget;
 struct play_writer {
     void *ctx;
     long (*write)(void *ctx, const short *buf, unsigned frames);
@@ -4550,6 +4915,10 @@ static int play_stream_loop(struct decoder *d, struct play_writer *w,
             logf_("play: writer failed after %llu produced frames",
                   produced_total);
             rc = -1;
+            break;
+        }
+        if (g_seg_budget && produced_total >= g_seg_budget) {
+            rc = 2; /* media44 segment done, decoder continues */
             break;
         }
         hal_beat();
@@ -4795,6 +5164,7 @@ static void decoder_close(struct decoder *d) {
 
 static int play_file(const char *path, unsigned start_sec,
                      unsigned known_dur_sec) {
+    g_t0 = now_ms(); /* media44 MATRIX44 timestamps */
     /* media37: re-exec self with the fixed LD_LIBRARY_PATH so
      * dlopen(audio.primary) resolves its system libs (bionic
      * reads the variable at linker init). exec keeps our pid,
@@ -4965,6 +5335,9 @@ static int play_file(const char *path, unsigned start_sec,
         logf_("play: no ALSA card -- skipping AFE attempt");
     } else if (!g_play_stop) {
         ensure_snd_nodes();
+        /* media44: .cnt reachable before any SmartPA put. */
+        tfa_cnt_stage();
+        tfa_state_dump("pre-play");
         mixer_dump_and_route();
         int card = g_pcm_card >= 0 ? g_pcm_card : 0;
         const char *force = getenv("WPE_AUDIO_PLAY_DEV");
@@ -5042,7 +5415,66 @@ static int play_file(const char *path, unsigned start_sec,
         struct mmap_writer mw = { &out, out.frames_written };
         struct play_writer pw = { &mw, mmap_writer_write,
                                   mmap_progress_frames, NULL, out.rate };
-        int rc = play_stream_loop(&d, &pw, start_sec, &dur_sec);
+        /* media44 audible matrix, once per boot, explicit play
+         * only: DMA consumes but silent (media43), so walk amp
+         * init / route variants in ~4 s song segments on the
+         * live stream. Ovo listens and notes when sound starts;
+         * MATRIX44 lines timestamp each segment. Final state is
+         * restored (both routes, amp on, gains restored) and the
+         * song continues. Marker first so a stop/seek/track
+         * switch never replays the matrix. */
+        int rc = 0;
+        if (access("/tmp/skyward-matrix44-done", F_OK) != 0 &&
+            !env_off("WPE_AUDIO_MATRIX44")) {
+            int mfd = open("/tmp/skyward-matrix44-done",
+                           O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (mfd >= 0) close(mfd);
+            static const char *const seg_names[] = {
+                "baseline-both", "smartpa-toggle",
+                "extamp-hplhpr-toggle", "i2s3-only", "adda-only",
+                "both-hwgain-boost", "smartpa-toggle2", NULL
+            };
+            logf_("MATRIX44 begin: 7 segments x ~4s song, LISTEN "
+                  "and note the second sound starts (if any)");
+            for (int seg = 0; seg_names[seg] && !g_play_stop; seg++) {
+                if (seg == 1 || seg == 6) amp_toggle_smartpa();
+                else if (seg == 2) amp_toggle_extamp_hplhpr();
+                else if (seg == 3) amp_route_mode_live(2);
+                else if (seg == 4) amp_route_mode_live(1);
+                else if (seg == 5) {
+                    amp_route_mode_live(0);
+                    amp_hw_gain_boost();
+                }
+                logf_("MATRIX44 seg%d/7 %s LISTEN elapsed_ms=%lld",
+                      seg + 1, seg_names[seg], elapsed_ms());
+                g_seg_budget = (unsigned long long)out.rate * 4;
+                rc = play_stream_loop(&d, &pw, start_sec, &dur_sec);
+                g_seg_budget = 0;
+                logf_("MATRIX44 seg%d/7 %s done rc=%d elapsed_ms=%lld",
+                      seg + 1, seg_names[seg], rc, elapsed_ms());
+                if (seg == 1) tfa_state_dump("post-smartpa-toggle");
+                if (rc == -1) break;
+                if (rc == 0) break; /* EOF inside a segment */
+            }
+            amp_hw_gain_restore();
+            amp_route_mode_live(0);
+            tfa_state_dump("post-matrix44");
+            logf_("MATRIX44 end rc=%d -- song continues in restored "
+                  "both-route state; if a segment was audible, "
+                  "report its number", rc);
+            if (g_play_stop) {
+                mmap_out_close(&out, 0);
+                decoder_close(&d);
+                return 0;
+            }
+            if (rc == 0) { /* song ended inside matrix */
+                mmap_out_close(&out, 1);
+                decoder_close(&d);
+                return 0;
+            }
+        }
+        if (rc != -1)
+            rc = play_stream_loop(&d, &pw, start_sec, &dur_sec);
         unsigned long long played = mmap_progress_frames(&mw);
         mmap_out_close(&out, rc == 0);
         if (rc == 0 || g_play_stop) {
@@ -5140,6 +5572,7 @@ int main(int argc, char **argv) {
             stage_firmware();
             tfa_bind_retry();
         }
+        tfa_cnt_stage();
         mixer_dump_and_route();
         unlink(result_path_buf("audio-probe-pcm.txt"));
         fork_timeout("pcm", pcm_child, 12000);
