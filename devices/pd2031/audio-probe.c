@@ -2414,8 +2414,8 @@ static void apply_speaker_route(struct mixer *mx) {
                 if (!e) break;
                 if (!strcasecmp(e, spk[i].v)) { want = (int)k; break; }
             }
-            if (want >= 0 && cur == want) continue;
-        } else if (cur == atoi(spk[i].v)) continue;
+            if (want >= 0 && cur == want) { logf_("speaker ctl '%s' at-target val=%d", spk[i].n, cur); continue; }
+        } else if (cur == atoi(spk[i].v)) { logf_("speaker ctl '%s' at-target val=%d", spk[i].n, cur); continue; }
         int rc = mixer_ctl_get_type(c) == MIXER_CTL_TYPE_ENUM
             ? mixer_ctl_set_enum_by_string(c, spk[i].v)
             : mixer_ctl_set_value(c, 0, atoi(spk[i].v));
@@ -2554,9 +2554,10 @@ static void mixer_dump_and_route(void) {
     {
         static const char *const needles[] = {
             "clock", "power", "afe", "adda", "i2s", "dl1", "dl12",
-            "dsp_", "smartpa", "mi2s", "hpl", "hpr", "mono", NULL};
+            "dsp_", "smartpa", "mi2s", "hpl", "hpr", "mono",
+            "gain", "volume", "mute", "switch", NULL};
         int shown = 0;
-        for (unsigned i = 0; i < n && shown < 140; i++) {
+        for (unsigned i = 0; i < n && shown < 220; i++) {
             struct mixer_ctl *ctl = mixer_get_ctl(mx, i);
             if (!ctl) continue;
             const char *name = mixer_ctl_get_name(ctl);
@@ -2780,11 +2781,15 @@ static long mmap_out_write(struct mmap_out *o, const short *buf,
              * deadline restarts below). */
             long long now = now_ms();
             if (!stall_since) {
+                static long long last_first_log = 0;
                 stall_since = stall_log = now;
                 mmap_out_start(o);
-                mmap_out_state(o, "avail0-first");
+                if (now - last_first_log >= 5000) {
+                    last_first_log = now;
+                    mmap_out_state(o, "avail0-first");
+                }
             }
-            if (now - stall_log >= 500) {
+            if (now - stall_log >= 5000) {
                 stall_log = now;
                 mmap_out_state(o, "avail0-stall");
             }
@@ -2898,6 +2903,29 @@ static int mmap_out_consumes(struct mmap_out *o, int wait_ms) {
     }
     /* media40: judge by the consumer -- hw_ptr advancing or
      * avail reopening within the bounded wait (~700 ms). */
+    /* media43: media42 consumes=yes was partly a large-buffer
+     * artifact (avail>0 with ring not full). Real consumption
+     * began after fill -> XRUN prepare -> start. Replicate that
+     * sequence immediately, then require hw_ptr advance. */
+    {
+        int prc = pcm_prepare(o->pcm);
+        o->started = 0;
+        logf_("probe dev%u media43 prepare rc=%d err='%s'", o->dev,
+              prc, pcm_get_error(o->pcm));
+        mmap_out_start(o);
+        /* refill ring with silence after prepare */
+        for (int k = 0; k < 8; k++) {
+            void *a2 = NULL; unsigned off2 = 0, av2 = 65536;
+            if (pcm_mmap_begin(o->pcm, &a2, &off2, &av2) < 0 || !a2 || !av2) break;
+            volatile uint32_t *d2 = (volatile uint32_t *)a2 + off2;
+            for (unsigned i = 0; i < av2; i++) d2[i] = 0;
+            int c2 = pcm_mmap_commit(o->pcm, off2, av2);
+            if (c2 <= 0) break;
+            o->frames_written += (unsigned)c2;
+            if (av2 < 4096) break;
+        }
+        if (!o->started) mmap_out_start(o);
+    }
     unsigned hw0 = 0;
     struct timespec ts = {0};
     int hrc0 = pcm_mmap_get_hw_ptr(o->pcm, &hw0, &ts);
@@ -2908,7 +2936,7 @@ static int mmap_out_consumes(struct mmap_out *o, int wait_ms) {
         int a = pcm_mmap_avail(o->pcm);
         unsigned hw = 0;
         int hrc = pcm_mmap_get_hw_ptr(o->pcm, &hw, &ts);
-        if (a > 0 || (hrc == 0 && hw != hw0)) {
+        if (hrc == 0 && hw != hw0) { (void)a;
             logf_("probe dev%u CONSUMES avail=%d hw_ptr=%u->%u "
                   "after %lld ms", o->dev, a, hw0, hw,
                   now_ms() - t0);
@@ -4964,20 +4992,23 @@ static int play_file(const char *path, unsigned start_sec,
                          unsigned rate; unsigned period; };
         struct variant vars[12];
         int nv = 0;
+        /* media43: period4096 is the MAIN path (media42 log:
+         * hw_ptr advanced to 1.48M frames after fill+prepare+
+         * start); matrix remains only as fallback. */
+        vars[nv++] = (struct variant){"period4096-main", dev, 4096, 0, 1, 900, 1, 0, 48000, 4096};
         vars[nv++] = (struct variant){"no-backend", dev, 4096, 0, 1, 600, 1, 0, 48000, 1024};
         vars[nv++] = (struct variant){"be-open-only", dev, 4096, 0, 1, 600, 2, 0, 48000, 1024};
         vars[nv++] = (struct variant){"adda-only", dev, 4096, 0, 1, 600, 1, 1, 48000, 1024};
         vars[nv++] = (struct variant){"i2s3-only", dev, 4096, 0, 1, 600, 1, 2, 48000, 1024};
         vars[nv++] = (struct variant){"rate44100", dev, 4096, 0, 1, 600, 1, 0, 44100, 1024};
         vars[nv++] = (struct variant){"period256", dev, 1024, 0, 1, 600, 1, 0, 48000, 256};
-        vars[nv++] = (struct variant){"period4096", dev, 4096, 0, 1, 600, 1, 0, 48000, 4096};
         vars[nv++] = (struct variant){"dl12-nobe", dev, 4096, 0, 12, 600, 1, 0, 48000, 1024};
         for (int vi = 0; vi < nv && !opened && !g_play_stop; vi++) {
             g_route_dl = vars[vi].dl;
             g_backend_mode = vars[vi].backend;
             g_route_mode = vars[vi].route_mode;
             g_period_size = vars[vi].period;
-            logf_("MATRIX42 variant=%s dev%u thresh=%u order=%d dl=%d "
+            logf_("MATRIX43 variant=%s dev%u thresh=%u order=%d dl=%d "
                   "backend=%d route_mode=%d rate=%u period=%u",
                   vars[vi].name, vars[vi].dev, vars[vi].thresh,
                   vars[vi].order, vars[vi].dl, vars[vi].backend,
@@ -4985,24 +5016,24 @@ static int play_file(const char *path, unsigned start_sec,
             if (mmap_out_open_ex(&out, card, vars[vi].dev, vars[vi].rate, 2,
                                  vars[vi].thresh,
                                  vars[vi].order) != 0) {
-                logf_("MATRIX42 variant=%s dev%u VERDICT consumes=no "
+                logf_("MATRIX43 variant=%s dev%u VERDICT consumes=no "
                       "(open failed)", vars[vi].name, vars[vi].dev);
                 continue;
             }
             route_reapply();
             if (mmap_out_consumes(&out, vars[vi].wait_ms)) {
                 opened = 1;
-                logf_("MATRIX42 variant=%s dev%u VERDICT consumes=yes "
+                logf_("MATRIX43 variant=%s dev%u VERDICT consumes=yes "
                       "-- real audio through mmap ring",
                       vars[vi].name, vars[vi].dev);
             } else {
-                logf_("MATRIX42 variant=%s dev%u VERDICT consumes=no",
+                logf_("MATRIX43 variant=%s dev%u VERDICT consumes=no",
                       vars[vi].name, vars[vi].dev);
                 mmap_out_close(&out, 0);
             }
         }
         if (!opened)
-            logf_("MATRIX42 all %d variants consumes=no -- silent "
+            logf_("MATRIX43 all %d variants consumes=no -- silent "
                   "paced fallback (no HAL/writei/panic)", nv);
     }
     if (g_play_stop) { decoder_close(&d); return 0; }
