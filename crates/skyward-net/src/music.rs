@@ -56,17 +56,24 @@ const REFERER: &str = "https://music.163.com/";
 /// stays so the label has one home.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
+    /// GD Studio unofficial aggregator (media45); ids are
+    /// NetEase ids underneath.
+    Gd,
+    /// NetEase completely-free filter (media37), the
+    /// fallback when GD answers 503 (media45 device log).
     Netease,
 }
 
 impl Source {
     pub fn label(self) -> &'static str {
         match self {
-            Source::Netease => "GD音乐台",
+            Source::Gd => "GD音乐台",
+            Source::Netease => "网易云免费",
         }
     }
     fn tag(self) -> &'static str {
         match self {
+            Source::Gd => "gd",
             Source::Netease => "netease",
         }
     }
@@ -147,7 +154,10 @@ fn get_text(agent: &ureq::Agent, url: &str, what: &str) -> Result<String> {
         .read_to_string()
         .with_context(|| format!("read {what} answer"))?;
     if !status.is_success() {
-        bail!("{what} answered {status}: {}", body.trim());
+        // 503 pages are whole HTML documents; the status line
+        // is the news, not the markup (media45 screenshot).
+        let brief: String = body.trim().chars().take(120).collect();
+        bail!("{what} answered {status}: {brief}");
     }
     Ok(body)
 }
@@ -159,19 +169,75 @@ fn get_text(agent: &ureq::Agent, url: &str, what: &str) -> Result<String> {
 /// reachability is unverified until the device confirms it.
 pub fn search(agent: &ureq::Agent, query: &str) -> Result<Vec<OnlineSong>> {
     let q = if query.trim().is_empty() { "流行歌曲" } else { query.trim() };
+    // GD first (unofficial, unfiltered, up to 100), with one
+    // retry: media45 on device got a bare 503 from GD and the
+    // whole online shelf died with it. A page-2 failure keeps
+    // page 1; a page-1 failure (or empty answer) falls back
+    // to the NetEase completely-free filter, which proved
+    // reachable on ovo's network in media44 (18 free songs).
+    let mut gd_err: Option<anyhow::Error> = None;
+    for attempt in 0..2 {
+        match search_gd(agent, q) {
+            Ok(found) if !found.is_empty() => return Ok(found),
+            Ok(_) => {
+                gd_err = Some(anyhow::anyhow!("GD音乐台搜索 returned no songs"));
+                break;
+            }
+            Err(e) => {
+                gd_err = Some(e);
+                if attempt == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(600));
+                }
+            }
+        }
+    }
+    match search_netease(agent, q) {
+        Ok(found) if !found.is_empty() => Ok(found),
+        Ok(_) => match gd_err {
+            // Both answered, neither listed a playable song.
+            Some(_) => Ok(Vec::new()),
+            None => Ok(Vec::new()),
+        },
+        Err(ne_err) => match gd_err {
+            Some(gd) => Err(ne_err.context(format!("GD音乐台 also failed: {gd:#}"))),
+            None => Err(ne_err),
+        },
+    }
+}
+
+fn search_gd(agent: &ureq::Agent, q: &str) -> Result<Vec<OnlineSong>> {
     let mut out: Vec<OnlineSong> = Vec::new();
     for page in 1..=2 {
         let url = format!(
             "https://music-api.gdstudio.xyz/api.php?types=search&source=netease&name={}&count=50&pages={page}",
             encode(q)
         );
-        let body = get_text(agent, &url, "GD音乐台搜索")?;
-        for song in parse_gd(&body)? {
-            if !out.iter().any(|s| s.id == song.id) { out.push(song); }
+        match get_text(agent, &url, "GD音乐台搜索").and_then(|b| parse_gd(&b)) {
+            Ok(songs) => {
+                for song in songs {
+                    if !out.iter().any(|s| s.id == song.id) { out.push(song); }
+                }
+            }
+            // Page 1 failing is the caller's fallback signal;
+            // page 2 failing just keeps what page 1 brought.
+            Err(e) if out.is_empty() => return Err(e),
+            Err(_) => break,
         }
         if out.len() >= 100 { break; }
     }
     Ok(out)
+}
+
+/// NetEase completely-free fallback: ask for 100 hits so the
+/// fee/privilege filter still leaves a full shelf (media44
+/// asked 50 and kept 18).
+fn search_netease(agent: &ureq::Agent, q: &str) -> Result<Vec<OnlineSong>> {
+    let url = format!(
+        "https://music.163.com/api/cloudsearch/pc?s={}&type=1&offset=0&limit=100",
+        encode(q)
+    );
+    let body = get_text(agent, &url, "网易云搜索")?;
+    parse_netease(&body)
 }
 
 /// GD search answer: a bare array of
@@ -195,7 +261,7 @@ fn parse_gd(body: &str) -> Result<Vec<OnlineSong>> {
             artist: artists,
             album: field(hit, "album").unwrap_or_default(),
             dur_sec: 0,
-            source: Source::Netease,
+            source: Source::Gd,
             id,
         })
     }).collect())
@@ -266,7 +332,7 @@ fn parse_netease(body: &str) -> Result<Vec<OnlineSong>> {
         })
         // The list shows a page at a time and rotation walks
         // it; twenty free songs is plenty of both.
-        .take(20)
+        .take(50)
         .collect())
 }
 
@@ -285,13 +351,30 @@ fn gd_stream_url(agent: &ureq::Agent, id: &str) -> Result<String> {
         .context("GD音乐台取流 answer has no url")
 }
 
+fn netease_outer_url(id: &str) -> Result<String> {
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+        bail!("NetEase song id is not a number: {id}");
+    }
+    Ok(format!(
+        "https://music.163.com/song/media/outer/url?id={id}.mp3"
+    ))
+}
+
 /// Resolve `song` to a stream address and prove it is the
 /// full song, not a trial clip, with a 512-byte Range probe.
 /// Search already listed only completely free songs; the
 /// probe is the guard against rights changing since.
 pub fn resolve(agent: &ureq::Agent, song: &OnlineSong) -> Result<Resolved> {
     let url = match song.source {
-        Source::Netease => gd_stream_url(agent, &song.id)?,
+        Source::Gd => match gd_stream_url(agent, &song.id)
+            .or_else(|_| gd_stream_url(agent, &song.id))
+        {
+            Ok(url) => url,
+            // GD ids are NetEase ids; the outer-url redirect
+            // is the same song without the aggregator.
+            Err(_) => netease_outer_url(&song.id)?,
+        },
+        Source::Netease => netease_outer_url(&song.id)?,
     };
     match probe_total(agent, &url) {
         Ok(total) if is_trial(total, song.dur_sec) => Ok(Resolved::Trial(format!(
@@ -467,10 +550,26 @@ mod tests {
             {"name":"无id","artist":[],"album":""}]"#;
         let songs = parse_gd(body).unwrap();
         assert_eq!(songs.len(), 2);
-        assert_eq!(songs[0].path(), "netease:387516");
+        assert_eq!(songs[0].path(), "gd:387516");
         assert_eq!(songs[0].source.label(), "GD音乐台");
         assert_eq!(songs[1].artist, "甲 / 乙");
         assert!(parse_gd(r#"{"code":200}"#).is_err());
+    }
+
+    #[test]
+    fn netease_fallback_lists_only_completely_free() {
+        let body = r#"{"code":200,"result":{"songs":[
+            {"id":387516,"name":"100种生活","fee":0,
+             "privilege":{"pl":320000},"ar":[{"name":"卢广仲"}],
+             "al":{"name":"100种生活"},"dt":287430},
+            {"id":2,"name":"VIP歌","fee":1,
+             "privilege":{"pl":320000},"ar":[],"al":{},"dt":1000},
+            {"id":3,"name":"无特权","fee":0,"ar":[],"al":{},"dt":1000}]}}"#;
+        let songs = parse_netease(body).unwrap();
+        assert_eq!(songs.len(), 1);
+        assert_eq!(songs[0].path(), "netease:387516");
+        assert_eq!(songs[0].source.label(), "网易云免费");
+        assert_eq!(songs[0].dur_sec, 287);
     }
 
     #[test]

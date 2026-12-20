@@ -246,7 +246,7 @@
 #include <tinyalsa/mixer.h>
 #include <tinyalsa/pcm.h>
 
-#define BUILD_TAG "media46"
+#define BUILD_TAG "media47"
 #define MINIMP3_IMPLEMENTATION
 #include "vendor/minimp3.h"
 #define DR_WAV_IMPLEMENTATION

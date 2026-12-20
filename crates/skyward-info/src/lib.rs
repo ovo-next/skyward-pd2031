@@ -28,7 +28,7 @@ pub const SWEX_VERSION: &str = "0.1.7";
 /// the music page, and mirrored in audio-probe logs, so a log file
 /// identifies its build unambiguously (the media44 log was re-sent
 /// as if it were media45, which had never been tested).
-pub const BUILD_TAG: &str = "media46";
+pub const BUILD_TAG: &str = "media47";
 
 /// The version as the About page says it: this extension's, and in
 /// brackets the Skyward release underneath.

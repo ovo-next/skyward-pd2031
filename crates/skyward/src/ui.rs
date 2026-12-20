@@ -3350,7 +3350,7 @@ impl Pages<'_> {
     fn music_play(&mut self, path: &str) {
         self.music_stop();
         self.music_dur = self.app.music_song_dur(path);
-        if path.starts_with("netease:") {
+        if path.starts_with("netease:") || path.starts_with("gd:") {
             // Candidates from the tapped song onward, at most
             // five: a stream that fails (or turns out to be a
             // trial clip after all) rotates to the next free
@@ -3388,6 +3388,9 @@ impl Pages<'_> {
                     let (source, id) = match song.path.split_once(':') {
                         Some(("netease", id)) => {
                             (Source::Netease, id.to_string())
+                        }
+                        Some(("gd", id)) => {
+                            (Source::Gd, id.to_string())
                         }
                         _ => continue,
                     };
@@ -3583,7 +3586,7 @@ impl Pages<'_> {
                     let source = found
                         .first()
                         .map(|s| s.source.label())
-                        .unwrap_or("GD音乐台");
+                        .unwrap_or("在线");
                     let songs: Vec<MusicSong> = found
                         .into_iter()
                         .map(|s| MusicSong {
