@@ -1,4 +1,26 @@
-/* media44: media43 log (asmoday_1_owqf) DMA truly consumes
+/* media46: the log re-sent 2026-12-20 (asmoday_1_4yfm) is
+ * byte-identical to media44's asmoday_3_u3xn (same MD5), so
+ * media45 (GD source, queue prev/next, paging, cnt deep search,
+ * MATRIX45) is still UNTESTED -- not failed. media46 keeps all
+ * of media45 and adds: BUILD_TAG media46 in every log start/play
+ * line (mirrored in UI device info + music page); MATRIX46 with
+ * per-segment setup AND teardown (media45 segments were
+ * cumulative and never restored mono Profile / chip selector,
+ * and route_reapply forced swdsp_smartpa_process_enable back to
+ * 0); per-segment dsp-state/fw-state + ctl readback; bounded
+ * forked debugfs writes dsp-state=1 (kernel has
+ * tfa98xx_dbgfs_dsp_state_set) and calibrate=1, explicit play
+ * only, clock/DMA live; debugfs file mode/size inventory and a
+ * bounded vendor/odm audio-param name inventory. Kernel Image
+ * strings show the container is EMBEDDED in the kernel
+ * (MUSIC_48000/VOICE_48000/GAME_48000/dsp_bypass_P profiles,
+ * small_SPK_PD2031_0702V1.vstep, tfa98xx_PD2031.cnt in the
+ * built-in blob), which explains cnt found=0 in vendor and
+ * fw-state=Ok with dsp-state=Stopped: the missing piece is
+ * DSP start/calibration/unmute, not the container file.
+ * No HAL write, no pcm_writei, no boot beep.
+ *
+ * media44: media43 log (asmoday_1_owqf) DMA truly consumes
  * (hw_ptr 311836, 6.5 s realtime), speaker ctls at target,
  * ADDA_DL_GAIN max, still silent. Kernel strings: vivo own
  * sound/soc/vivo/tfa9894/tfa98xx.c, config tfa98xx_PD2031.cnt,
@@ -224,6 +246,7 @@
 #include <tinyalsa/mixer.h>
 #include <tinyalsa/pcm.h>
 
+#define BUILD_TAG "media46"
 #define MINIMP3_IMPLEMENTATION
 #include "vendor/minimp3.h"
 #define DR_WAV_IMPLEMENTATION
@@ -2353,6 +2376,8 @@ static int g_route_dl = 1; /* media41: 1 or 12 (matrix variant) */
 static int g_route_mode = 0; /* media42: 0 both, 1 ADDA only, 2 I2S3 only */
 static int g_backend_mode = 0; /* media42: 0 open+prepare, 1 none, 2 open only */
 static unsigned g_period_size = 1024; /* media42 matrix */
+static int g_keep_swdsp; /* media46: MATRIX46 seg2 holds swdsp=1;
+                          * route_reapply must not clear it */
 static void afe_dsp_off_and_narrow(struct mixer *mx) {
     unsigned n = mixer_get_num_ctls(mx);
     int dsp_off = 0, dsp_present = 0, cleared = 0, kept = 0;
@@ -2365,7 +2390,8 @@ static void afe_dsp_off_and_narrow(struct mixer *mx) {
             (!strncasecmp(name, "dsp_", 4) &&
              (name_has(name, "_default_en") ||
               name_has(name, "_runtime_en"))) ||
-            !strcasecmp(name, "swdsp_smartpa_process_enable");
+            (!strcasecmp(name, "swdsp_smartpa_process_enable") &&
+             !g_keep_swdsp);
         if (is_dsp_en) {
             dsp_present++;
             int before = mixer_ctl_get_value(ctl, 0);
@@ -3275,12 +3301,12 @@ static void tfa_cnt_walk(const char *path, int depth) {
         g_cnt_found++;
         char dst[1024];
         snprintf(dst, sizeof(dst), "/lib/firmware/%s", e->d_name);
-        logf_("tfa45 cnt hit %s (%lld B)", full, (long long)st.st_size);
+        logf_("tfa46 cnt hit %s (%lld B)", full, (long long)st.st_size);
         if (exists_path(dst)) continue;
         if (symlink(full, dst) == 0 || copy_file_bounded(full, dst) == 0)
             g_cnt_staged++;
         else
-            logf_("tfa45 cnt stage %s FAILED errno=%d %s", full,
+            logf_("tfa46 cnt stage %s FAILED errno=%d %s", full,
                   errno, strerror(errno));
     }
     ap_closedir(dir);
@@ -3291,7 +3317,7 @@ static void tfa_cnt_stage(void) {
      * bounded) for any .cnt / tfa98 file and log every hit. */
     static const char *const dirs[] = {
         "/vendor", "/odm", "/system", "/product", "/mnt/vendor",
-        "/mnt/system", NULL
+        "/mnt/system", "/persist", NULL
     };
     g_cnt_found = 0; g_cnt_staged = 0;
     mkdir("/lib/firmware", 0755);
@@ -3300,7 +3326,7 @@ static void tfa_cnt_stage(void) {
     char cur[512] = {0};
     read_first_line("/sys/module/firmware_class/parameters/path",
                     cur, sizeof(cur));
-    logf_("tfa45 cnt found=%d staged=%d firmware_class_path='%s'",
+    logf_("tfa46 cnt found=%d staged=%d firmware_class_path='%s'",
           found, staged, cur);
 }
 
@@ -3459,6 +3485,116 @@ static void tfa_state_dump(const char *label) {
     dump_file("/proc/asound/card0/pcm0p/sub0/status", 12);
     dump_file("/proc/asound/card0/pcm0p/sub0/hw_params", 12);
     tfa_dmesg_tail(label);
+}
+
+/* ---- media46: amp DSP start probes ------------------------------
+ * fw-state=Ok + dsp-state=Stopped in every media44 dump, and the
+ * container is kernel-embedded, so the missing step is DSP
+ * start / calibration / unmute. Kernel symbols prove debugfs
+ * dsp-state has a setter (tfa98xx_dbgfs_dsp_state_set) and a
+ * calibrate file exists. Writes run in a forked child with a
+ * 3 s cap, explicit play only, MI2S clock + DMA live; a hang
+ * kills the child, never the player. rpc is inventoried
+ * (mode/size) but never written: its command format is unknown. */
+static const char *tfa_debugfs_dir(void) {
+    static char dir[256];
+    if (dir[0]) return dir;
+    ap_dir *d = ap_opendir("/sys/kernel/debug");
+    if (d) {
+        struct dirent *e;
+        while ((e = ap_readdir(d)) != NULL) {
+            if (name_has(e->d_name, "tfa")) {
+                snprintf(dir, sizeof(dir), "/sys/kernel/debug/%s",
+                         e->d_name);
+                break;
+            }
+        }
+        ap_closedir(d);
+    }
+    if (!dir[0]) snprintf(dir, sizeof(dir), "/sys/kernel/debug/none");
+    return dir;
+}
+static void tfa46_state_line(const char *label) {
+    char path[512], dsp[128] = "?", fw[128] = "?", temp[64] = "?";
+    snprintf(path, sizeof(path), "%s/dsp-state", tfa_debugfs_dir());
+    read_first_line(path, dsp, sizeof(dsp));
+    snprintf(path, sizeof(path), "%s/fw-state", tfa_debugfs_dir());
+    read_first_line(path, fw, sizeof(fw));
+    snprintf(path, sizeof(path), "%s/TEMP", tfa_debugfs_dir());
+    read_first_line(path, temp, sizeof(temp));
+    logf_("tfa46 [%s] dsp-state=%s fw-state=%s TEMP=%s dir=%s",
+          label, dsp, fw, temp, tfa_debugfs_dir());
+}
+static const char *g_tfa46_write_file, *g_tfa46_write_val;
+static void tfa46_write_child(void) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/%s", tfa_debugfs_dir(),
+             g_tfa46_write_file);
+    int fd = open(path, O_WRONLY);
+    if (fd < 0) {
+        logf_("tfa46 write %s open FAILED errno=%d %s", path,
+              errno, strerror(errno));
+        return;
+    }
+    ssize_t w = write(fd, g_tfa46_write_val,
+                      strlen(g_tfa46_write_val));
+    int er = errno;
+    close(fd);
+    logf_("tfa46 write %s <- '%s' rc=%zd errno=%d %s", path,
+          g_tfa46_write_val, w, w < 0 ? er : 0,
+          w < 0 ? strerror(er) : "ok");
+}
+static void tfa46_debugfs_write(const char *file, const char *val) {
+    g_tfa46_write_file = file;
+    g_tfa46_write_val = val;
+    int rc = fork_timeout("tfa46-write", tfa46_write_child, 3000);
+    logf_("tfa46 write %s='%s' child_rc=%d (-2=timeout)", file,
+          val, rc);
+    tfa46_state_line(file);
+}
+/* Mode/size of every amp debugfs file (rpc/calibrate writability
+ * is evidence even where we do not write) + bounded name
+ * inventory of vendor/odm audio param files. Read-only. */
+static void tfa46_inventory(void) {
+    ap_dir *d = ap_opendir(tfa_debugfs_dir());
+    if (d) {
+        struct dirent *e;
+        while ((e = ap_readdir(d)) != NULL) {
+            if (e->d_name[0] == '.') continue;
+            char full[512];
+            snprintf(full, sizeof(full), "%s/%s",
+                     tfa_debugfs_dir(), e->d_name);
+            struct stat st;
+            if (stat(full, &st) == 0)
+                logf_("tfa46 debugfs %s mode=%o size=%lld", e->d_name,
+                      (unsigned)(st.st_mode & 0777),
+                      (long long)st.st_size);
+        }
+        ap_closedir(d);
+    } else {
+        logf_("tfa46 debugfs dir %s absent", tfa_debugfs_dir());
+    }
+    static const char *const dirs[] = {
+        "/vendor/etc", "/odm/etc", "/vendor/firmware", NULL
+    };
+    static const char *const nd[] = {
+        "audio", "smartpa", "tfa", "mixer", "speaker", "param",
+        NULL
+    };
+    for (int i = 0; dirs[i]; i++) {
+        ap_dir *dd = ap_opendir(dirs[i]);
+        if (!dd) { logf_("tfa46 etc %s absent", dirs[i]); continue; }
+        struct dirent *e;
+        int shown = 0;
+        while ((e = ap_readdir(dd)) != NULL && shown < 40) {
+            if (e->d_name[0] == '.') continue;
+            if (!contains_any(e->d_name, nd)) continue;
+            logf_("tfa46 etc %s/%s", dirs[i], e->d_name);
+            shown++;
+        }
+        ap_closedir(dd);
+        logf_("tfa46 etc %s audio-ish shown=%d", dirs[i], shown);
+    }
 }
 
 /* ---- media36: HAL route bring-up --------------------------------
@@ -5165,6 +5301,8 @@ static void decoder_close(struct decoder *d) {
 static int play_file(const char *path, unsigned start_sec,
                      unsigned known_dur_sec) {
     g_t0 = now_ms(); /* media44 MATRIX44 timestamps */
+    logf_("play: build=%s file=%s start=%u", BUILD_TAG, path,
+          start_sec);
     /* media37: re-exec self with the fixed LD_LIBRARY_PATH so
      * dlopen(audio.primary) resolves its system libs (bionic
      * reads the variable at linker init). exec keeps our pid,
@@ -5321,6 +5459,7 @@ static int play_file(const char *path, unsigned start_sec,
         logf_("play: HAL opt-in path failed, pure AFE attempt "
               "at +%us", start_sec);
     } else {
+        logf_("play: build=%s", BUILD_TAG);
         logf_("play: HAL write OFF by default (media40, ADSP "
               "not loaded; WPE_AUDIO_HAL_WRITE=1 is the known-"
               "panic opt-in) -- pure AFE attempt, no HAL "
@@ -5415,64 +5554,102 @@ static int play_file(const char *path, unsigned start_sec,
         struct mmap_writer mw = { &out, out.frames_written };
         struct play_writer pw = { &mw, mmap_writer_write,
                                   mmap_progress_frames, NULL, out.rate };
-        /* media44 audible matrix, once per boot, explicit play
-         * only: DMA consumes but silent (media43), so walk amp
-         * init / route variants in ~4 s song segments on the
-         * live stream. Ovo listens and notes when sound starts;
-         * MATRIX44 lines timestamp each segment. Final state is
-         * restored (both routes, amp on, gains restored) and the
-         * song continues. Marker first so a stop/seek/track
-         * switch never replays the matrix. */
+        /* media46 audible matrix, once per boot, explicit play
+         * only, ~4 s song per segment on the consuming stream.
+         * Each segment is ISOLATED: setup, listen, teardown
+         * restore, dsp-state readback (media45 segments were
+         * cumulative). Segments 5/6 are the new DSP-start
+         * probes (debugfs dsp-state=1, calibrate=1, forked +
+         * bounded). No HAL, no pcm_writei, no boot beep. */
         int rc = 0;
-        if (access("/tmp/skyward-matrix45-done", F_OK) != 0 &&
-            !env_off("WPE_AUDIO_MATRIX45")) {
-            int mfd = open("/tmp/skyward-matrix45-done",
+        if (access("/tmp/skyward-matrix46-done", F_OK) != 0 &&
+            !env_off("WPE_AUDIO_MATRIX46")) {
+            int mfd = open("/tmp/skyward-matrix46-done",
                            O_WRONLY | O_CREAT | O_TRUNC, 0644);
             if (mfd >= 0) close(mfd);
             static const char *const seg_names[] = {
                 "baseline", "swdsp-smartpa-on", "mono-bypass",
-                "chip-selector-1", "cnt-stage-smartpa",
-                "smartpa-toggle", NULL
+                "chip-selector-1", "dsp-state-write-1",
+                "calibrate-write-1", "mono-stop-restart",
+                "cnt-stage-smartpa", NULL
             };
-            logf_("MATRIX45 begin: 6 segments x ~4s song, LISTEN "
-                  "and note the second sound starts (if any)");
+            logf_("MATRIX46 begin build=%s: 8 segments x ~4s "
+                  "song, LISTEN and note the segment/second "
+                  "sound starts (if any)", BUILD_TAG);
+            tfa46_inventory();
+            tfa46_state_line("pre-matrix46");
             for (int seg = 0; seg_names[seg] && !g_play_stop; seg++) {
+                struct mixer *mx;
                 if (seg == 1) {
-                    struct mixer *mx = mixer_open_card();
+                    g_keep_swdsp = 1;
+                    mx = mixer_open_card();
                     if (mx) { ctl_force_put(mx,
                         "swdsp_smartpa_process_enable", "1");
                         mixer_close(mx); }
                 } else if (seg == 2) {
-                    struct mixer *mx = mixer_open_card();
+                    mx = mixer_open_card();
                     if (mx) { ctl_force_put(mx, "mono Profile",
                         "dsp_bypass_P"); mixer_close(mx); }
                 } else if (seg == 3) {
-                    struct mixer *mx = mixer_open_card();
+                    mx = mixer_open_card();
                     if (mx) { ctl_force_put(mx, "TFA_CHIP_SELECTOR",
                         "1"); mixer_close(mx); }
                     amp_toggle_smartpa();
                 } else if (seg == 4) {
+                    tfa46_debugfs_write("dsp-state", "1");
+                } else if (seg == 5) {
+                    tfa46_debugfs_write("calibrate", "1");
+                } else if (seg == 6) {
+                    mx = mixer_open_card();
+                    if (mx) { ctl_force_put(mx, "mono Stop", "1");
+                        mixer_close(mx); }
+                    usleep(120000);
+                    mx = mixer_open_card();
+                    if (mx) { ctl_force_put(mx, "mono Stop", "0");
+                        ctl_force_put(mx, "mono mute", "0");
+                        mixer_close(mx); }
+                    amp_toggle_smartpa();
+                } else if (seg == 7) {
                     tfa_cnt_stage();
                     amp_toggle_smartpa();
-                    tfa_state_dump("post-cnt-stage");
-                } else if (seg == 5) amp_toggle_smartpa();
-                logf_("MATRIX45 seg%d/6 %s LISTEN elapsed_ms=%lld",
+                }
+                tfa46_state_line(seg_names[seg]);
+                logf_("MATRIX46 seg%d/8 %s LISTEN elapsed_ms=%lld",
                       seg + 1, seg_names[seg], elapsed_ms());
                 g_seg_budget = (unsigned long long)out.rate * 4;
                 rc = play_stream_loop(&d, &pw, start_sec, &dur_sec);
                 g_seg_budget = 0;
-                logf_("MATRIX45 seg%d/6 %s done rc=%d elapsed_ms=%lld",
+                logf_("MATRIX46 seg%d/8 %s done rc=%d elapsed_ms=%lld",
                       seg + 1, seg_names[seg], rc, elapsed_ms());
-                if (seg == 1) tfa_state_dump("post-smartpa-toggle");
+                tfa46_state_line(seg_names[seg]);
+                /* Teardown: restore this segment's change. */
+                if (seg == 1) {
+                    mx = mixer_open_card();
+                    if (mx) { ctl_force_put(mx,
+                        "swdsp_smartpa_process_enable", "0");
+                        mixer_close(mx); }
+                    g_keep_swdsp = 0;
+                } else if (seg == 2) {
+                    mx = mixer_open_card();
+                    if (mx) { ctl_force_put(mx, "mono Profile",
+                        "MUSIC_48000"); mixer_close(mx); }
+                } else if (seg == 3) {
+                    mx = mixer_open_card();
+                    if (mx) { ctl_force_put(mx, "TFA_CHIP_SELECTOR",
+                        "0"); mixer_close(mx); }
+                    amp_toggle_smartpa();
+                }
                 if (rc == -1) break;
                 if (rc == 0) break; /* EOF inside a segment */
             }
+            g_keep_swdsp = 0;
             amp_hw_gain_restore();
             amp_route_mode_live(0);
-            tfa_state_dump("post-matrix45");
-            logf_("MATRIX45 end rc=%d -- song continues in restored "
-                  "both-route state; if a segment was audible, "
-                  "report its number", rc);
+            tfa_state_dump("post-matrix46");
+            tfa46_state_line("post-matrix46");
+            logf_("MATRIX46 end rc=%d -- song continues in "
+                  "restored both-route state; if a segment was "
+                  "audible, report its number", rc);
             if (g_play_stop) {
                 mmap_out_close(&out, 0);
                 decoder_close(&d);
@@ -5520,7 +5697,7 @@ int main(int argc, char **argv) {
     }
     g_t0 = now_ms();
     alarm(25); /* backstop; launcher kills at 15 s, phases self-bound */
-    logf_("start pid=%d uid=%d sine=%d hal_optin=%d route=%d init=%d "
+    logf_("start build=" BUILD_TAG " pid=%d uid=%d sine=%d hal_optin=%d route=%d init=%d "
           "insmod=%d on_device=%d (media40: HAL off by default, "
           "no boot beep, no mt6853 dlopen/open)", (int)getpid(),
           (int)getuid(),

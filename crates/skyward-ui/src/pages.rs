@@ -26,7 +26,7 @@ use crate::texts;
 use crate::theme::Theme;
 use crate::icons::{self, Icon};
 use crate::widgets::{self, Caption, Detail, DockButton, Fact, Outline, Row, Spec, SystemCard, SystemMark, Tone, Trail};
-use skyward_info::{DeviceInfo, VERSION, version_text};
+use skyward_info::{BUILD_TAG, DeviceInfo, VERSION, version_text};
 use skyward_install::{Outcome, Place as FlashPlace, Reflash, Refusal, Stage};
 use skyward_net::download::Progress;
 use skyward_net::saved::Saved;
@@ -849,6 +849,17 @@ pub fn music(cx: &Ctx) -> Frame {
         cx.state.music_face,
         Action::MusicFace,
     ));
+    // Build round tag, small under the faces at the left margin:
+    // a screenshot or log must name its build (media46).
+    c.text(
+        &f.body,
+        BUILD_TAG,
+        m.margin,
+        m.dp(122.0),
+        m.dp(11.0),
+        t.pal.subtitle,
+        None,
+    );
 
     let mut caret = None;
     let mut fields = Vec::new();
