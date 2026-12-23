@@ -1898,6 +1898,86 @@ struct WpeWork {
 /// Songs in the phone's music folders: mp3/flac/wav the mmap player
 /// can decode, gathered a few folders deep from the usual places
 /// shared storage keeps them, sorted by name.
+/// media50: run one audio-probe helper mode, its stderr lines
+/// to the log (amp50/browser-audio evidence), bounded. Returns
+/// the exit success; timeout kills the child and reads false.
+fn audio_probe_run(mode: &str, percent: u32, timeout_ms: u64) -> bool {
+    use std::io::Read;
+    let mut child = match std::process::Command::new("/system/bin/audio-probe")
+        .arg(mode)
+        .arg(percent.to_string())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => {
+            let _ = skyward_sys::kmsg(&format!(
+                "amp50/browser-audio: {mode} spawn failed: {e}"
+            ));
+            return false;
+        }
+    };
+    let mut pipe = child.stderr.take();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        if let Some(pipe) = pipe.as_mut() {
+            let _ = pipe.read_to_string(&mut text);
+        }
+        let _ = tx.send(text);
+    });
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            Err(_) => break None,
+        }
+    };
+    if let Ok(text) = rx.recv_timeout(Duration::from_millis(500)) {
+        for line in text.lines() {
+            let _ = skyward_sys::kmsg(line);
+        }
+    }
+    match status {
+        Some(status) => {
+            let _ = skyward_sys::kmsg(&format!(
+                "amp50/browser-audio: {mode} percent={percent} exit={status}"
+            ));
+            status.success()
+        }
+        None => {
+            let _ = skyward_sys::kmsg(&format!(
+                "amp50/browser-audio: {mode} percent={percent} timed out/killed"
+            ));
+            false
+        }
+    }
+}
+
+/// media50 browser-audio gate: prep must reach amp Init
+/// complete (audio-probe exit 0) before tinyalsasink is ranked
+/// in. Bounded at 12 s (calibrate cap 3 s + poll 3 s + route).
+fn browser_audio_prep(percent: u32) -> bool {
+    audio_probe_run("browser-audio-prep", percent, 12_000)
+}
+
+/// Fade-in ramp / live volume: detached so the UI never waits
+/// on mixer writes; lines still land in the log.
+fn audio_probe_detached(mode: &'static str, percent: u32) {
+    std::thread::spawn(move || {
+        audio_probe_run(mode, percent, 6_000);
+    });
+}
+
 fn scan_music() -> Vec<MusicSong> {
     const ROOTS: [&str; 6] = [
         "/sdcard/Music",
@@ -2132,6 +2212,12 @@ struct Pages<'a> {
     /// A toast stood over the browser at the last show, so its
     /// going redraws the browser without it.
     browser_toast: bool,
+    /// media50: browser audio gate verdict for the standing
+    /// session (prep reached amp Init complete) and the media
+    /// volume step last handed to the ADDA cap, so volume keys
+    /// act live on browser sound too.
+    browser_audio_on: bool,
+    browser_volume_written: Option<u8>,
     /// Asking GitHub for Skyward's newest release, and updating to it.
     skyward_checker: Option<updates::Worker>,
     skyward_updater: Option<updates::Worker>,
@@ -2596,6 +2682,8 @@ impl<'a> Pages<'a> {
             browser_temp_confirms: 0,
             browser_overlay: false,
             browser_toast: false,
+            browser_audio_on: false,
+            browser_volume_written: None,
             skyward_checker: None,
             skyward_updater: None,
             shell: None,
@@ -3948,6 +4036,7 @@ impl Pages<'_> {
     /// controls stop claiming it is playing.
     fn music_told(&mut self) {
         self.music_volume_file();
+        self.browser_volume_told();
         // Collected first: handling PlayFile starts the player,
         // which borrows self mutably.
         let msgs: Vec<MusicMsg> = match self.music_rx.as_ref() {
@@ -5209,6 +5298,29 @@ impl Pages<'_> {
         self.app.show_browser_prompt(title, body, rows, now);
     }
 
+    /// media50: volume keys/slider while the browser stands
+    /// move the ADDA cap live (the browser sink's samples are
+    /// not ours to scale). Skipped while music plays: the
+    /// player owns ADDA at stock and gains in software.
+    fn browser_volume_told(&mut self) {
+        if self.browser.is_none() || !self.browser_audio_on {
+            return;
+        }
+        if self.music_child.is_some() {
+            return;
+        }
+        let step = self.app.state.media_volume.min(15);
+        if self.browser_volume_written == Some(step) {
+            return;
+        }
+        self.browser_volume_written = Some(step);
+        let percent = step as u32 * 100 / 15;
+        let _ = skyward_sys::kmsg(&format!(
+            "amp50/browser-audio: volume step {step}/15 -> {percent}% to ADDA cap"
+        ));
+        audio_probe_detached("adda-volume", percent);
+    }
+
     /// Launch the browser session on the verified bundle and
     /// put it over the pages. A launch that fails — the vendor
     /// graphics library gone, a FIFO that will not make — is
@@ -5226,6 +5338,17 @@ impl Pages<'_> {
             desktop: self.app.state.browser_desktop,
         };
         self.browser_root = root.clone();
+        // media50: browser sound gate. Prep (route + amp-start
+        // recipe + ADDA cap at 0) must reach Init complete
+        // before the sink is ranked in; any failure keeps the
+        // muted rank-0 browser. The fade-in ramp runs after
+        // spawn so first samples never blast.
+        let step = self.app.state.media_volume.min(15);
+        let percent = step as u32 * 100 / 15;
+        let audio_on = browser_audio_prep(percent);
+        let _ = skyward_sys::kmsg(&format!(
+            "amp50/browser-audio: decision audio_on={audio_on} step={step}/15 percent={percent}"
+        ));
         match crate::wpe_browser_ui::Browser::launch(
             &root,
             w,
@@ -5234,9 +5357,15 @@ impl Pages<'_> {
             self.app.state.lang,
             prefs,
             start_url,
+            audio_on,
         ) {
             Ok(browser) => {
                 let _ = skyward_sys::kmsg("the WPE browser session is open");
+                self.browser_audio_on = audio_on;
+                self.browser_volume_written = Some(step);
+                if audio_on {
+                    audio_probe_detached("adda-ramp", percent);
+                }
                 self.browser = Some(browser);
                 self.browser_overlay = false;
                 self.browser_toast = false;

@@ -1151,8 +1151,8 @@ impl Session {
     /// names the launcher protocol is spoken under. The
     /// launcher's stdout and stderr append to `run.log` beside
     /// the bundle, as the frame test's did.
-    pub fn spawn(root: &Path, w: u32, h: u32, prefs: BrowserPrefs, start_url: Option<&str>) -> Result<Session> {
-        let env = crate::wpe_test::browser_env(root)?;
+    pub fn spawn(root: &Path, w: u32, h: u32, prefs: BrowserPrefs, start_url: Option<&str>, audio_on: bool) -> Result<Session> {
+        let env = crate::wpe_test::browser_env(root, audio_on)?;
         Session::spawn_with_env(root, w, h, env, prefs, start_url)
     }
 

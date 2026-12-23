@@ -288,9 +288,9 @@ enum Candidate {
 impl Browser {
     /// Launch the browser on the verified bundle at `root`,
     /// over a panel of `w`×`h` at `px_per_dp`.
-    pub fn launch(root: &Path, w: u32, h: u32, px_per_dp: f32, lang: Lang, prefs: BrowserPrefs, start_url: Option<&str>) -> anyhow::Result<Browser> {
+    pub fn launch(root: &Path, w: u32, h: u32, px_per_dp: f32, lang: Lang, prefs: BrowserPrefs, start_url: Option<&str>, audio_on: bool) -> anyhow::Result<Browser> {
         let layout = Layout::new(w, h, px_per_dp);
-        let session = Session::spawn(root, w, layout.viewport_h, prefs, start_url)?;
+        let session = Session::spawn(root, w, layout.viewport_h, prefs, start_url, audio_on)?;
         Ok(Browser {
             told_h: layout.viewport_h,
             session,

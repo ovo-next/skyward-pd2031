@@ -1,4 +1,28 @@
-/* media49: SOUND PROVEN on media48 (ovo heard it). MATRIX46
+/* media50: clicks/dropouts on media49 (ovo). Two suspects, both
+ * addressed, neither claimed fixed -- ovo's ears + amp50 log
+ * decide: (1) single-thread decode->resample->gain->DMA squeezed
+ * by 41-115 ms UI frames against a 341 ms DMA ring -> feeder
+ * decoupling: ~2 s decode-ahead ring, independent feeder thread
+ * (SCHED_FIFO attempt, nice fallback) feeding DMA, DMA ring
+ * period4096x4 unchanged, no pcm_writei; (2) resampler boundary
+ * bug: last-frame was read AFTER decoder_pull overwrote in_buf
+ * (new buffer's frame 8191) and interpolation endpoints spanned
+ * the wrong frames every 8192 input frames (~186 ms) -> two-frame
+ * window resampler, correct across buffer boundaries by
+ * construction. Gain: ADDA_DL_GAIN fixed at stock 63311 (was
+ * volume-scaled on top of software gain = double attenuation);
+ * volume is software-only (percent/100)^2, max near unity,
+ * default 53% moderate, 300 ms fade-in kept. amp50 log lines:
+ * gains/rate/profile at start, underrun-risk + decode-starvation
+ * counters with timestamps, periodic + final summary.
+ * Browser audio (ovo: browser still silent): skyward runs
+ * `browser-audio-prep <percent>` before spawning the browser
+ * (route + amp-start recipe + ADDA volume cap left at 0), then
+ * `adda-ramp <percent>` fades the cap in; volume keys while the
+ * browser stands run `adda-volume <percent>`. Prep failure ->
+ * skyward keeps tinyalsasink rank 0 (muted, smooth video).
+ * UI shows no mediaNN (media50); BUILD_TAG is log/filename only.
+ * media49: SOUND PROVEN on media48 (ovo heard it). MATRIX46
  * seg7 prep is the winning amp start: calibrate=1 (seg6, alone
  * still Stopped), then mono Stop 0->1->0, mono mute 0, SmartPA
  * 1->0, MI2S Clock ON, SmartPA 0->1 -> dsp-state=Init complete
@@ -247,6 +271,8 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <math.h>
+#include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -254,6 +280,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/mount.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
@@ -265,7 +292,7 @@
 #include <tinyalsa/mixer.h>
 #include <tinyalsa/pcm.h>
 
-#define BUILD_TAG "media49"
+#define BUILD_TAG "media50"
 #define MINIMP3_IMPLEMENTATION
 #include "vendor/minimp3.h"
 #define DR_WAV_IMPLEMENTATION
@@ -316,6 +343,18 @@ static long long elapsed_ms(void);
 #define VOLUME_FILE "/tmp/skyward-music-volume"
 static int g_vol_percent = 53;
 static int g_vol_adda_dirty = 1;
+/* media50: ADDA_DL_GAIN stock value, fixed for the music player
+ * (volume software-only). Browser mode (g_adda_scaled=1) caps
+ * ADDA by the same (percent/100)^2 curve instead, because the
+ * browser sink has no software gain lever we control; the cap
+ * is the same audible curve, applied in hardware. */
+#define ADDA_STOCK_GAIN 63311
+static int g_adda_scaled = 0;
+static int adda_target(void) {
+    if (!g_adda_scaled) return ADDA_STOCK_GAIN;
+    double f = g_vol_percent / 100.0;
+    return (int)(ADDA_STOCK_GAIN * f * f);
+}
 static double g_gain_cur = -1.0;
 static int g_fade_armed = 1;
 static unsigned long long g_fade_total, g_fade_done;
@@ -347,7 +386,7 @@ static void volume_poll(void) {
           g_vol_percent, v, (v / 100.0) * (v / 100.0),
           elapsed_ms());
     g_vol_percent = v;
-    g_vol_adda_dirty = 1;
+    /* media50: ADDA stays at stock; volume is software-only. */
 }
 
 /* Result files: /data/wpe when the bundle dir exists (browser run),
@@ -2506,8 +2545,9 @@ static void adda_gain_apply_mx(struct mixer *mx) {
         if (mixer_ctl_get_type(ctl) != MIXER_CTL_TYPE_INT) continue;
         int lo = mixer_ctl_get_range_min(ctl);
         int hi = mixer_ctl_get_range_max(ctl);
-        int target = lo + (int)((long long)(hi - lo) *
-                                g_vol_percent / 100);
+        int target = adda_target();
+        if (target < lo) target = lo;
+        if (target > hi) target = hi;
         unsigned nv = mixer_ctl_get_num_values(ctl);
         if (!nv) nv = 1;
         int rc = 0;
@@ -2515,8 +2555,10 @@ static void adda_gain_apply_mx(struct mixer *mx) {
             int r = mixer_ctl_set_value(ctl, vi, target);
             if (r) rc = r;
         }
-        logf_("volume: '%s' ->%d (range %d..%d, percent=%d) rc=%d",
-              name, target, lo, hi, g_vol_percent, rc);
+        logf_("amp50: '%s' ->%d (range %d..%d, percent=%d "
+              "scaled=%d stock=%d) rc=%d",
+              name, target, lo, hi, g_vol_percent,
+              g_adda_scaled, ADDA_STOCK_GAIN, rc);
     }
     g_vol_adda_dirty = 0;
 }
@@ -3726,14 +3768,14 @@ static int dsp_state_read(char *buf, size_t sz) {
     }
     return 0;
 }
-static void amp_start_winning(void) {
+static int amp_start_winning(void) {
     char dsp[128];
     dsp_state_read(dsp, sizeof(dsp));
     logf_("amp49: dsp-state=%s elapsed_ms=%lld", dsp,
           elapsed_ms());
     if (strstr(dsp, "Init complete")) {
         logf_("amp49: already Init complete, sequence skipped");
-        return;
+        return 1;
     }
     long long t0 = now_ms();
     tfa46_debugfs_write("calibrate", "1");
@@ -3770,7 +3812,7 @@ static void amp_start_winning(void) {
         if (strstr(dsp, "Init complete")) {
             logf_("amp49: Init complete in %lld ms -- feeding "
                   "song from its start", now_ms() - t0);
-            return;
+            return 1;
         }
         if (g_play_stop || now_ms() >= deadline) break;
         usleep(100000);
@@ -3778,6 +3820,7 @@ static void amp_start_winning(void) {
     logf_("amp49: dsp-state=%s after %lld ms (no Init complete "
           "in ~3 s) -- playing anyway", dsp, now_ms() - t0);
     tfa46_state_line("amp49-timeout");
+    return 0;
 }
 
 /* ---- media36: HAL route bring-up --------------------------------
@@ -5181,125 +5224,373 @@ struct play_writer {
     int (*finish)(void *ctx); /* flush tail; may be NULL */
     unsigned rate;
 };
-static int play_stream_loop(struct decoder *d, struct play_writer *w,
-                            unsigned start_sec, unsigned *dur_sec) {
-    static short in_buf[8192 * 2];
-    static short out_buf[8192 * 2];
-    unsigned in_have = 0;
-    double pos = 0.0;
-    double step = (double)d->rate / (double)w->rate;
-    short last_l = 0, last_r = 0;
-    int eof = 0, rc = 0;
-    unsigned long long produced_total = 0;
-    long long t0 = now_ms(), last_log = t0, last_pos = 0;
-    while (!g_play_stop) {
-        unsigned produced = 0;
-        while (produced < 4096 && !g_play_stop) {
-            if ((unsigned)pos >= in_have) {
-                if (eof) break;
-                long got = decoder_pull(d, in_buf, 8192);
-                if (got <= 0) { eof = 1; break; }
-                if (in_have > 0) {
-                    unsigned at = in_have - 1;
-                    last_l = in_buf[at * d->channels];
-                    last_r = d->channels == 2 ? in_buf[at * 2 + 1]
-                                              : last_l;
+/* media50 feeder decoupling. The producer (main thread) only
+ * decodes + resamples into a ~2 s ring; a feeder thread applies
+ * volume/fade and feeds the writer (DMA mmap ring period4096x4,
+ * unchanged). A 41-115 ms UI frame can no longer squeeze the
+ * DMA feed directly: the feeder wakes on its own schedule and
+ * the decode-ahead ring absorbs producer stalls. Counters are
+ * the amp50 evidence: underrun-risk (feeder found the ring
+ * empty mid-song), low-water (ring under 8192 frames while
+ * feeding), decode starvation (decoder_pull blocked >100 ms,
+ * e.g. streaming download wait). */
+struct feed_ring {
+    short *buf;              /* cap stereo frames */
+    unsigned cap, head, tail, count;
+    int producer_done, feeder_failed;
+    pthread_mutex_t mu;
+    pthread_cond_t can_read, can_write;
+    unsigned long long produced, fed;
+    unsigned long long underrun_events, lowwater_events;
+    unsigned long long starve_events, starve_ms;
+    unsigned ring_min;       /* frames, after first second fed */
+    int underrun_logged;
+};
+struct feeder_ctx {
+    struct feed_ring *ring;
+    struct play_writer *w;
+    unsigned start_sec;
+    unsigned *dur_sec;
+    long long t0;
+    int rc;
+};
+static void apply_gain(short *buf, unsigned frames, unsigned rate) {
+    volume_poll();
+    if (g_vol_adda_dirty) adda_gain_apply();
+    if (g_fade_armed) {
+        g_fade_total = (unsigned long long)rate * 300 / 1000;
+        g_fade_done = 0;
+        g_fade_armed = 0;
+        g_gain_cur = 0.0;
+    }
+    double target = (g_vol_percent / 100.0) * (g_vol_percent / 100.0);
+    if (g_gain_cur < 0.0) g_gain_cur = target;
+    double step_g = frames ? (target - g_gain_cur) / frames : 0.0;
+    double g = g_gain_cur;
+    for (unsigned i = 0; i < frames; i++) {
+        double fade = 1.0;
+        if (g_fade_done + i < g_fade_total)
+            fade = (double)(g_fade_done + i) / (double)g_fade_total;
+        double eff = g * fade;
+        buf[i * 2] = (short)(buf[i * 2] * eff);
+        buf[i * 2 + 1] = (short)(buf[i * 2 + 1] * eff);
+        g += step_g;
+    }
+    g_gain_cur = target;
+    g_fade_done += frames;
+}
+static void amp50_summary(struct feed_ring *r, struct play_writer *w,
+                          const char *where, long long t0) {
+    logf_("amp50: %s elapsed_ms=%lld produced=%llu fed=%llu "
+          "ring=%u frames (%u ms) ring_min=%u ms "
+          "underrun_risk=%llu lowwater=%llu decode_starve=%llu "
+          "(%llu ms) percent=%d sw_gain=%.3f adda_target=%d",
+          where, now_ms() - t0, r->produced, r->fed, r->count,
+          w->rate ? r->count * 1000 / w->rate : 0,
+          (w->rate && r->ring_min != (unsigned)-1)
+              ? r->ring_min * 1000 / w->rate : 0,
+          r->underrun_events, r->lowwater_events,
+          r->starve_events, r->starve_ms, g_vol_percent,
+          (g_vol_percent / 100.0) * (g_vol_percent / 100.0),
+          adda_target());
+}
+static void *feeder_main(void *arg) {
+    struct feeder_ctx *fc = arg;
+    struct feed_ring *r = fc->ring;
+    struct play_writer *w = fc->w;
+    /* Scheduling: SCHED_FIFO first (feeder must not wait behind
+     * UI/decode), nice fallback for the player process. */
+    struct sched_param sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.sched_priority = 10;
+    int src = pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
+    if (src != 0) {
+        int nrc = setpriority(PRIO_PROCESS, 0, -10);
+        logf_("amp50: feeder SCHED_FIFO rc=%d (%s), nice fallback "
+              "setpriority(-10) rc=%d", src, strerror(src), nrc);
+    } else {
+        logf_("amp50: feeder SCHED_FIFO prio=10");
+    }
+    static short chunk[4096 * 2];
+    long long last_pos = 0, last_log = fc->t0;
+    int empty_episode = 0;
+    for (;;) {
+        unsigned take = 0;
+        pthread_mutex_lock(&r->mu);
+        for (;;) {
+            if (g_play_stop || r->feeder_failed) break;
+            if (r->count > 0) break;
+            if (r->producer_done) break;
+            if (r->fed > 0 && !empty_episode) {
+                empty_episode = 1;
+                r->underrun_events++;
+                if (r->underrun_logged < 20) {
+                    r->underrun_logged++;
+                    logf_("amp50: underrun-risk #%llu ring empty "
+                          "mid-song elapsed_ms=%lld fed=%llu",
+                          r->underrun_events, now_ms() - fc->t0,
+                          r->fed);
                 }
-                pos -= in_have;
-                if (pos < 0) pos = 0;
-                in_have = (unsigned)got;
-                continue;
             }
-            unsigned i0 = (unsigned)pos;
-            double frac = pos - i0;
-            short l0 = i0 == 0 && produced_total ? last_l
-                       : in_buf[i0 * d->channels];
-            short r0 = d->channels == 2
-                ? (i0 == 0 && produced_total ? last_r
-                                             : in_buf[i0 * 2 + 1])
-                : l0;
-            unsigned i1 = i0 + 1 < in_have ? i0 + 1 : i0;
-            short l1 = in_buf[i1 * d->channels];
-            short r1 = d->channels == 2 ? in_buf[i1 * 2 + 1] : l1;
-            out_buf[produced * 2] =
-                (short)(l0 + (l1 - l0) * frac);
-            out_buf[produced * 2 + 1] =
-                (short)(r0 + (r1 - r0) * frac);
-            produced++;
-            pos += step;
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 100 * 1000 * 1000;
+            if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+            pthread_cond_timedwait(&r->can_read, &r->mu, &ts);
         }
-        if (produced == 0) break;
-        produced_total += produced;
-        /* media49 volume: poll the control file, ramp the
-         * software gain across this chunk, 300 ms fade-in
-         * armed per play so the first samples never blast. */
-        volume_poll();
-        if (g_vol_adda_dirty) adda_gain_apply();
-        if (g_fade_armed) {
-            g_fade_total = (unsigned long long)w->rate * 300 / 1000;
-            g_fade_done = 0;
-            g_fade_armed = 0;
-            g_gain_cur = 0.0;
+        if (r->count > 0 && !g_play_stop && !r->feeder_failed) {
+            take = r->count > 4096 ? 4096 : r->count;
+            unsigned first = r->cap - r->head;
+            if (first > take) first = take;
+            memcpy(chunk, r->buf + r->head * 2,
+                   first * 2 * sizeof(short));
+            if (take > first)
+                memcpy(chunk + first * 2, r->buf,
+                       (take - first) * 2 * sizeof(short));
+            r->head = (r->head + take) % r->cap;
+            r->count -= take;
+            if (r->fed > w->rate && r->count < r->ring_min)
+                r->ring_min = r->count;
+            if (!r->producer_done && r->fed > w->rate &&
+                r->count < 8192)
+                r->lowwater_events++;
+            pthread_cond_signal(&r->can_write);
         }
-        {
-            double target = (g_vol_percent / 100.0) *
-                            (g_vol_percent / 100.0);
-            if (g_gain_cur < 0.0) g_gain_cur = target;
-            double step_g = (target - g_gain_cur) / produced;
-            double g = g_gain_cur;
-            for (unsigned i = 0; i < produced; i++) {
-                double fade = 1.0;
-                if (g_fade_done + i < g_fade_total)
-                    fade = (double)(g_fade_done + i) /
-                           (double)g_fade_total;
-                double eff = g * fade;
-                out_buf[i * 2] = (short)(out_buf[i * 2] * eff);
-                out_buf[i * 2 + 1] =
-                    (short)(out_buf[i * 2 + 1] * eff);
-                g += step_g;
-            }
-            g_gain_cur = target;
-            g_fade_done += produced;
+        int done = r->producer_done && r->count == 0;
+        pthread_mutex_unlock(&r->mu);
+        if (take == 0) {
+            if (done || g_play_stop || r->feeder_failed) break;
+            continue;
         }
-        if (w->write(w->ctx, out_buf, produced) < 0) {
-            logf_("play: writer failed after %llu produced frames",
-                  produced_total);
-            rc = -1;
+        empty_episode = 0;
+        apply_gain(chunk, take, w->rate);
+        if (w->write(w->ctx, chunk, take) < 0) {
+            logf_("amp50: feeder writer failed after %llu fed frames",
+                  r->fed);
+            pthread_mutex_lock(&r->mu);
+            r->feeder_failed = 1;
+            pthread_cond_broadcast(&r->can_write);
+            pthread_mutex_unlock(&r->mu);
+            fc->rc = -1;
             break;
         }
-        if (g_seg_budget && produced_total >= g_seg_budget) {
-            rc = 2; /* media44 segment done, decoder continues */
-            break;
-        }
+        r->fed += take;
         hal_beat();
         if (now_ms() - last_pos > 500) {
             last_pos = now_ms();
-            unsigned at = start_sec +
-                (unsigned)(w->progress_frames(w->ctx) / w->rate);
-            if (!*dur_sec && d->kind == 3 && d->mp3_bitrate_kbps &&
-                d->mp3_final)
-                *dur_sec = at;
-            play_pos_write(at, *dur_sec);
+            play_pos_write(fc->start_sec +
+                               (unsigned)(w->progress_frames(w->ctx) /
+                                          w->rate),
+                           *fc->dur_sec);
         }
         if (now_ms() - last_log > 10000) {
             last_log = now_ms();
-            logf_("play: progress %llu frames (%.1f s) elapsed=%lld ms",
-                  w->progress_frames(w->ctx),
-                  (double)w->progress_frames(w->ctx) / w->rate,
-                  now_ms() - t0);
+            amp50_summary(r, w, "periodic", fc->t0);
         }
-        if (eof && (unsigned)pos >= in_have) break;
+    }
+    return NULL;
+}
+static int play_stream_loop(struct decoder *d, struct play_writer *w,
+                            unsigned start_sec, unsigned *dur_sec) {
+    static short in_buf[8192 * 2];
+    static short out_buf[4096 * 2];
+    unsigned in_have = 0, in_at = 0;
+    double step = (double)d->rate / (double)w->rate;
+    double frac = 0.0;
+    short cur_l = 0, cur_r = 0, nxt_l = 0, nxt_r = 0;
+    int have_cur = 0, have_nxt = 0, rc = 0;
+    long long t0 = now_ms();
+
+    struct feed_ring ring;
+    memset(&ring, 0, sizeof(ring));
+    ring.cap = w->rate * 2; /* ~2 s decode-ahead */
+    ring.ring_min = (unsigned)-1;
+    ring.buf = malloc((size_t)ring.cap * 2 * sizeof(short));
+    pthread_mutex_init(&ring.mu, NULL);
+    pthread_cond_init(&ring.can_read, NULL);
+    pthread_cond_init(&ring.can_write, NULL);
+    if (!ring.buf) {
+        logf_("amp50: ring alloc FAILED cap=%u", ring.cap);
+        return -1;
+    }
+    /* amp50 start line: gains/rate/profile as they stand. */
+    {
+        char profile[64] = "?";
+        int adda_now = -1;
+        struct mixer *mx = mixer_open_card();
+        if (mx) {
+            struct mixer_ctl *pc =
+                mixer_get_ctl_by_name(mx, "mono Profile");
+            if (pc && mixer_ctl_get_type(pc) == MIXER_CTL_TYPE_ENUM) {
+                const char *e = mixer_ctl_get_enum_string(
+                    pc, (unsigned)mixer_ctl_get_value(pc, 0));
+                if (e) snprintf(profile, sizeof(profile), "%s", e);
+            }
+            unsigned n = mixer_get_num_ctls(mx);
+            for (unsigned i = 0; i < n; i++) {
+                struct mixer_ctl *ctl = mixer_get_ctl(mx, i);
+                const char *name = ctl ? mixer_ctl_get_name(ctl) : NULL;
+                if (name && name_has(name, "adda_dl_gain")) {
+                    adda_now = mixer_ctl_get_value(ctl, 0);
+                    break;
+                }
+            }
+            mixer_close(mx);
+        }
+        logf_("amp50: start build=%s rate_in=%u rate_out=%u ch=%u "
+              "profile=%s percent=%d sw_gain=%.3f adda_now=%d "
+              "adda_target=%d scaled=%d ring_cap=%u frames "
+              "(%u ms) dma_period=%u x4 elapsed_ms=%lld",
+              BUILD_TAG, d->rate, w->rate, d->channels, profile,
+              g_vol_percent,
+              (g_vol_percent / 100.0) * (g_vol_percent / 100.0),
+              adda_now, adda_target(), g_adda_scaled, ring.cap,
+              w->rate ? ring.cap * 1000 / w->rate : 0,
+              g_period_size, elapsed_ms());
+    }
+    struct feeder_ctx fc = { &ring, w, start_sec, dur_sec, t0, 0 };
+    pthread_t feeder;
+    int feeder_on = pthread_create(&feeder, NULL, feeder_main, &fc) == 0;
+    if (!feeder_on)
+        logf_("amp50: feeder pthread_create FAILED, direct-write "
+              "fallback (media49 shape)");
+
+    /* Next input frame from the chunk queue; decoder_pull waits
+     * (streaming download) are decode starvation, timestamped. */
+    #define NEXT_FRAME(l, r) ({ \
+        int ok_ = 0; \
+        while (!ok_) { \
+            if (in_at < in_have) { \
+                (l) = in_buf[in_at * d->channels]; \
+                (r) = d->channels == 2 ? in_buf[in_at * 2 + 1] : (l); \
+                in_at++; ok_ = 1; break; \
+            } \
+            long long pull_t0 = now_ms(); \
+            long got = decoder_pull(d, in_buf, 8192); \
+            long long pull_ms = now_ms() - pull_t0; \
+            if (pull_ms > 100) { \
+                ring.starve_events++; \
+                ring.starve_ms += (unsigned long long)pull_ms; \
+                if (ring.starve_events <= 20) \
+                    logf_("amp50: decode-starve #%llu decoder_pull " \
+                          "%lld ms elapsed_ms=%lld produced=%llu", \
+                          ring.starve_events, pull_ms, \
+                          now_ms() - t0, ring.produced); \
+            } \
+            if (got <= 0) break; \
+            in_have = (unsigned)got; in_at = 0; \
+        } \
+        ok_; })
+    have_cur = NEXT_FRAME(cur_l, cur_r);
+    if (have_cur) have_nxt = NEXT_FRAME(nxt_l, nxt_r);
+
+    while (!g_play_stop && have_cur) {
+        unsigned produced = 0;
+        while (produced < 4096 && have_cur && !g_play_stop) {
+            out_buf[produced * 2] =
+                (short)(cur_l + (nxt_l - cur_l) * frac);
+            out_buf[produced * 2 + 1] =
+                (short)(cur_r + (nxt_r - cur_r) * frac);
+            produced++;
+            frac += step;
+            while (frac >= 1.0) {
+                frac -= 1.0;
+                if (have_nxt) {
+                    cur_l = nxt_l; cur_r = nxt_r;
+                    have_nxt = NEXT_FRAME(nxt_l, nxt_r);
+                    if (!have_nxt) { nxt_l = cur_l; nxt_r = cur_r; }
+                } else {
+                    have_cur = 0;
+                    break;
+                }
+            }
+        }
+        if (produced == 0) break;
+        ring.produced += produced;
+        if (!*dur_sec && d->kind == 3 && d->mp3_bitrate_kbps &&
+            d->mp3_final)
+            *dur_sec = start_sec +
+                       (unsigned)(ring.produced / w->rate);
+        if (feeder_on) {
+            /* Push into the ring, waiting for room (no spin). */
+            unsigned pushed = 0;
+            while (pushed < produced && !g_play_stop) {
+                pthread_mutex_lock(&ring.mu);
+                while (ring.count == ring.cap && !g_play_stop &&
+                       !ring.feeder_failed) {
+                    struct timespec ts;
+                    clock_gettime(CLOCK_REALTIME, &ts);
+                    ts.tv_nsec += 100 * 1000 * 1000;
+                    if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+                    pthread_cond_timedwait(&ring.can_write,
+                                           &ring.mu, &ts);
+                }
+                if (ring.feeder_failed) {
+                    pthread_mutex_unlock(&ring.mu);
+                    rc = -1;
+                    break;
+                }
+                unsigned room = ring.cap - ring.count;
+                unsigned take = produced - pushed;
+                if (take > room) take = room;
+                unsigned first = ring.cap - ring.tail;
+                if (first > take) first = take;
+                memcpy(ring.buf + ring.tail * 2,
+                       out_buf + pushed * 2,
+                       first * 2 * sizeof(short));
+                if (take > first)
+                    memcpy(ring.buf, out_buf + (pushed + first) * 2,
+                           (take - first) * 2 * sizeof(short));
+                ring.tail = (ring.tail + take) % ring.cap;
+                ring.count += take;
+                pushed += take;
+                pthread_cond_signal(&ring.can_read);
+                pthread_mutex_unlock(&ring.mu);
+            }
+            if (rc == -1) break;
+        } else {
+            apply_gain(out_buf, produced, w->rate);
+            if (w->write(w->ctx, out_buf, produced) < 0) {
+                logf_("play: writer failed after %llu produced frames",
+                      ring.produced);
+                rc = -1;
+                break;
+            }
+            ring.fed += produced;
+            hal_beat();
+            play_pos_write(start_sec +
+                               (unsigned)(w->progress_frames(w->ctx) /
+                                          w->rate),
+                           *dur_sec);
+        }
+        if (g_seg_budget && ring.produced >= g_seg_budget) {
+            rc = 2; /* media44 segment done, decoder continues */
+            break;
+        }
+    }
+    #undef NEXT_FRAME
+    if (feeder_on) {
+        pthread_mutex_lock(&ring.mu);
+        ring.producer_done = 1;
+        pthread_cond_broadcast(&ring.can_read);
+        pthread_mutex_unlock(&ring.mu);
+        pthread_join(feeder, NULL);
+        if (fc.rc != 0 && rc == 0) rc = fc.rc;
     }
     if (rc == 0 && w->finish && !g_play_stop)
         rc = w->finish(w->ctx);
-    /* Final position from accepted frames, even on stop. */
     play_pos_write(start_sec +
                        (unsigned)(w->progress_frames(w->ctx) / w->rate),
                    *dur_sec);
+    amp50_summary(&ring, w, "final", t0);
     logf_("play: loop done rc=%d progress=%llu frames (%.1f s) "
           "stop=%d elapsed=%lld ms", rc, w->progress_frames(w->ctx),
           (double)w->progress_frames(w->ctx) / w->rate,
           (int)g_play_stop, now_ms() - t0);
+    free(ring.buf);
+    pthread_mutex_destroy(&ring.mu);
+    pthread_cond_destroy(&ring.can_read);
+    pthread_cond_destroy(&ring.can_write);
     return rc;
 }
 
@@ -5905,7 +6196,96 @@ static int play_file(const char *path, unsigned start_sec,
     return src;
 }
 
+/* ---- media50 browser audio -------------------------------------
+ * Skyward runs browser-audio-prep before spawning the browser:
+ * speaker route + the proven amp-start recipe + ADDA volume cap
+ * (same (percent/100)^2 curve as the player's software gain,
+ * applied to ADDA_DL_GAIN because the browser sink's samples are
+ * not ours to scale), left at 0 so adda-ramp can fade it in
+ * after spawn. Exit 0 only when dsp-state is Init complete;
+ * skyward keeps tinyalsasink rank 0 (muted) on any failure.
+ * adda-volume is the live volume-key path while the browser
+ * stands. No HAL, no pcm_writei, no beep: mixer writes only. */
+static void adda_set_value(int value) {
+    struct mixer *mx = mixer_open_card();
+    if (!mx) return;
+    unsigned n = mixer_get_num_ctls(mx);
+    for (unsigned i = 0; i < n; i++) {
+        struct mixer_ctl *ctl = mixer_get_ctl(mx, i);
+        if (!ctl) continue;
+        const char *name = mixer_ctl_get_name(ctl);
+        if (!name || !name_has(name, "adda_dl_gain")) continue;
+        if (mixer_ctl_get_type(ctl) != MIXER_CTL_TYPE_INT) continue;
+        int lo = mixer_ctl_get_range_min(ctl);
+        int hi = mixer_ctl_get_range_max(ctl);
+        int target = value < lo ? lo : value > hi ? hi : value;
+        unsigned nv = mixer_ctl_get_num_values(ctl);
+        if (!nv) nv = 1;
+        int rc = 0;
+        for (unsigned vi = 0; vi < nv; vi++) {
+            int r = mixer_ctl_set_value(ctl, vi, target);
+            if (r) rc = r;
+        }
+        logf_("amp50/browser-audio: '%s' ->%d rc=%d now=%d",
+              name, target, rc, mixer_ctl_get_value(ctl, 0));
+    }
+    mixer_close(mx);
+}
+static int browser_audio_prep(int percent) {
+    g_t0 = now_ms();
+    g_adda_scaled = 1;
+    g_vol_percent = volume_clamp(percent);
+    logf_("amp50/browser-audio: prep start build=%s percent=%d "
+          "cap=%d stock=%d", BUILD_TAG, g_vol_percent,
+          adda_target(), ADDA_STOCK_GAIN);
+    if (card_count() <= 0) {
+        logf_("amp50/browser-audio: prep FAILED no ALSA card -- "
+              "skyward keeps browser muted");
+        return 3;
+    }
+    ensure_snd_nodes();
+    tfa_cnt_stage();
+    route_reapply();
+    int init = amp_start_winning();
+    adda_set_value(0); /* ramp fades the cap in after spawn */
+    logf_("amp50/browser-audio: prep done init_complete=%d "
+          "cap=%d elapsed_ms=%lld -- %s", init, adda_target(),
+          elapsed_ms(),
+          init ? "browser audio enabled" : "browser stays muted");
+    return init ? 0 : 3;
+}
+static int adda_ramp(int percent) {
+    g_t0 = now_ms();
+    g_adda_scaled = 1;
+    g_vol_percent = volume_clamp(percent);
+    int target = adda_target();
+    logf_("amp50/browser-audio: fade-in ramp 0->%d over 2.5 s "
+          "percent=%d", target, g_vol_percent);
+    for (int i = 1; i <= 25; i++) {
+        adda_set_value(target * i / 25);
+        usleep(100000);
+    }
+    logf_("amp50/browser-audio: fade-in done cap=%d "
+          "elapsed_ms=%lld", target, elapsed_ms());
+    return 0;
+}
+static int adda_volume(int percent) {
+    g_t0 = now_ms();
+    g_adda_scaled = 1;
+    g_vol_percent = volume_clamp(percent);
+    logf_("amp50/browser-audio: live volume percent=%d cap=%d",
+          g_vol_percent, adda_target());
+    adda_set_value(adda_target());
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc >= 3 && !strcmp(argv[1], "browser-audio-prep"))
+        return browser_audio_prep(atoi(argv[2]));
+    if (argc >= 3 && !strcmp(argv[1], "adda-ramp"))
+        return adda_ramp(atoi(argv[2]));
+    if (argc >= 3 && !strcmp(argv[1], "adda-volume"))
+        return adda_volume(atoi(argv[2]));
     if (argc >= 3 && !strcmp(argv[1], "play"))
         return play_file(argv[2],
                          argc >= 4 ? (unsigned)atoi(argv[3]) : 0,

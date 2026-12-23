@@ -24,16 +24,22 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// different clock.
 pub const SWEX_VERSION: &str = "0.1.7";
 
-/// Build round tag (media46): shown in device info, the boot log and
-/// the music page, and mirrored in audio-probe logs, so a log file
-/// identifies its build unambiguously (the media44 log was re-sent
-/// as if it were media45, which had never been tested).
-pub const BUILD_TAG: &str = "media49";
+/// Build round tag: logs and the delivered filename only (media50,
+/// ovo: no mediaNN on any UI surface). Mirrored in audio-probe logs,
+/// so a log file identifies its build unambiguously (the media44 log
+/// was re-sent as if it were media45, which had never been tested).
+pub const BUILD_TAG: &str = "media50";
 
-/// The version as the About page says it: this extension's, and in
-/// brackets the Skyward release underneath.
+/// The version as the UI says it (About, device info, settings):
+/// this extension's, and in brackets the Skyward release underneath.
+/// No build round tag on screen.
 pub fn version_text() -> String {
-    format!("SWEX v{SWEX_VERSION} (v{VERSION}) {BUILD_TAG}")
+    format!("SWEX v{SWEX_VERSION} (v{VERSION})")
+}
+
+/// The version as logs say it: the UI text plus the build round tag.
+pub fn version_text_log() -> String {
+    format!("{} {BUILD_TAG}", version_text())
 }
 
 const CPU: &str = "/sys/devices/system/cpu";

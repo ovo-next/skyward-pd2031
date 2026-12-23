@@ -28,7 +28,7 @@ use crate::widgets::{
     self, Caption, Detail, DockButton, Fact, Outline, Row, Spec, SystemCard, SystemMark, Tone,
     Trail,
 };
-use skyward_info::{BUILD_TAG, DeviceInfo, VERSION, version_text};
+use skyward_info::{DeviceInfo, VERSION, version_text};
 use skyward_install::{Outcome, Place as FlashPlace, Reflash, Refusal, Stage};
 use skyward_net::download::Progress;
 use skyward_net::saved::Saved;
@@ -889,17 +889,7 @@ pub fn music(cx: &Ctx) -> Frame {
         cx.state.music_face,
         Action::MusicFace,
     ));
-    // Build round tag, small under the faces at the left margin:
-    // a screenshot or log must name its build (media46).
-    c.text(
-        &f.body,
-        BUILD_TAG,
-        m.margin,
-        m.dp(122.0),
-        m.dp(11.0),
-        t.pal.subtitle,
-        None,
-    );
+    // No build round tag on screen (media50); logs carry it.
 
     let mut caret = None;
     let mut fields = Vec::new();
@@ -1709,7 +1699,7 @@ pub fn store(cx: &Ctx) -> Frame {
             &f.body,
             label,
             m.w as f32 / 2.0,
-            y + m.dp(33.0),
+            y + m.dp(26.0),
             m.dp(17.0),
             t.pal.text,
         );
@@ -1861,7 +1851,7 @@ pub fn store(cx: &Ctx) -> Frame {
                     &f.body,
                     &name,
                     x + w / 2.0,
-                    y + m.dp(24.0),
+                    y + m.dp(18.0),
                     m.dp(15.0),
                     if chosen { t.pal.bg } else { t.pal.text },
                 );
@@ -1945,11 +1935,11 @@ pub fn store(cx: &Ctx) -> Frame {
                     m.dp(24.0),
                     t.pal.chevron,
                 );
-                c.text(
+                c.text_vc(
                     &f.body,
                     &app.name,
                     m.margin + m.dp(56.0),
-                    y + m.dp(26.0),
+                    y + m.dp(21.0),
                     m.dp(17.0),
                     t.pal.text,
                     None,
@@ -1962,11 +1952,11 @@ pub fn store(cx: &Ctx) -> Frame {
                     size_text(app.size),
                     if installed { " · 已安装" } else { "" }
                 );
-                c.text(
+                c.text_vc(
                     &f.body,
                     &sub,
                     m.margin + m.dp(56.0),
-                    y + m.dp(50.0),
+                    y + m.dp(44.0),
                     m.dp(14.0),
                     t.pal.subtitle,
                     None,

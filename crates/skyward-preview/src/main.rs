@@ -936,15 +936,50 @@ fn main() -> Result<()> {
         ("00-17-store-mine-light", StoreFace::Mine, false),
         ("00-17-store-home-dark", StoreFace::Home, true),
     ];
+    // media50: seed the shelf so rows/chips/buttons render for
+    // alignment checks (the empty faces hid the offsets ovo saw).
+    let seed_apps: Vec<skyward_net::store::App> = [
+        ("star-wallpaper", "星空壁纸", "壁纸", true),
+        ("dusk-wallpaper", "黄昏壁纸", "壁纸", true),
+        ("script-chain", "脚本链测试包", "工具", false),
+        ("aether-tone", "Aether 提示音", "音乐", false),
+        ("store-readme", "Aether 商店说明", "书籍", false),
+    ]
+    .iter()
+    .map(|(id, name, category, featured)| skyward_net::store::App {
+        id: id.to_string(),
+        name: name.to_string(),
+        description: "样本应用，用于商店排版核对。".to_string(),
+        category: category.to_string(),
+        version: "1.0".to_string(),
+        size: 1_234_567,
+        sha256: String::new(),
+        url: String::new(),
+        kind: skyward_net::store::Kind::Wallpaper,
+        featured: *featured,
+    })
+    .collect();
     for (name, face, dark) in store {
         let mut app = opened(Screen::Store, w, h, ppd);
         app.state.store_face = face;
         app.state.dark = dark;
+        app.state.store_apps = seed_apps.clone();
+        app.state.store_installed = vec!["star-wallpaper".to_string()];
         let _ = app.tick(0);
         let mut c = Canvas::new(w, h);
         app.compose(&mut c, &fonts, &info, "21:40", &shot_date(), 200);
         let path = out.join(format!("{name}.png"));
         write_png(&path, &c)?;
+    }
+
+    {
+        let mut app = opened(Screen::Store, w, h, ppd);
+        app.state.store_apps = seed_apps.clone();
+        app.state.store_detail = Some("script-chain".to_string());
+        let _ = app.tick(0);
+        let mut c = Canvas::new(w, h);
+        app.compose(&mut c, &fonts, &info, "21:40", &shot_date(), 200);
+        write_png(&out.join("00-17-store-detail-light.png"), &c)?;
     }
 
     // The same page half way through a change: a word touched, so the face

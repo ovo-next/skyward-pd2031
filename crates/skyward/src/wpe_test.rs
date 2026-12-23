@@ -1556,7 +1556,7 @@ fn run_env_for(root: &Path, attempt: &FrameAttempt) -> Vec<(String, String)> {
 /// the FIFOs, the viewport). Where the vendor Mali library is
 /// not there, the error names it: there is no frameless
 /// fallback to fall back to.
-pub fn browser_env(root: &Path) -> Result<Vec<(String, String)>> {
+pub fn browser_env(root: &Path, audio_on: bool) -> Result<Vec<(String, String)>> {
     let attempt = vendor_attempt("browser");
     make_runnable(root)?;
     if let Some(missing) = prepare_egl_links(root, &attempt)? {
@@ -1570,15 +1570,36 @@ pub fn browser_env(root: &Path) -> Result<Vec<(String, String)>> {
     // wants netd, which recovery has not got) and the bundle's
     // CA store for TLS.
     env.push(("WPE_DNS_SHIM".into(), "1".into()));
-    // media40: tinyalsasink rank-out restored. media39's
-    // PCM_MMAP sink cannot panic via WRITEI, but with ADSP
-    // never loaded in recovery (ramoops: audio_ipi_init_
-    // dsp_hifi3, g_dma[2] NULL, prepare_to_wait_event NULL
-    // deref) the AFE ring does not consume, so the sink
-    // stalls video instead of sounding. Honest silent
-    // browser, smooth video, no panic path; the media39
-    // bundle manifest above is unchanged.
-    env.push(("GST_PLUGIN_FEATURE_RANK".into(), "tinyalsasink:0".into()));
+    // media50: browser sound, gated. The bundle sink is the
+    // media39 PCM_MMAP-patched tinyalsasink (WRITEI ioctl never
+    // issued); DMA consumption (period4096) and the amp-start
+    // recipe are proven since media48/49. Skyward runs
+    // audio-probe browser-audio-prep (route + amp start + ADDA
+    // volume cap) before spawn and passes audio_on only when
+    // dsp-state reached Init complete; otherwise rank 0 keeps
+    // the media40 honest silent browser, smooth video, no
+    // stall/panic path. Bundle manifest unchanged.
+    if audio_on {
+        // Period-shape shim (ramdisk): forces the sink's
+        // pcm_open to the player's proven period4096x4 +
+        // start_threshold 4096 and PCM_MMAP, ahead of the
+        // bundle's own wpe shim in LD_PRELOAD order.
+        for (key, value) in env.iter_mut() {
+            if key == "LD_PRELOAD" {
+                *value = format!(
+                    "/system/lib64/libskyward-browser-audio.so:{value}"
+                );
+            }
+        }
+    }
+    env.push((
+        "GST_PLUGIN_FEATURE_RANK".into(),
+        if audio_on {
+            "tinyalsasink:256".into()
+        } else {
+            "tinyalsasink:0".into()
+        },
+    ));
     env.push(("SSL_CERT_FILE".into(), root.join("etc/ssl/certs/ca-certificates.crt").display().to_string()));
     Ok(env)
 }
