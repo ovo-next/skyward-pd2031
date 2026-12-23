@@ -22,6 +22,67 @@ impl StoreFace {
     pub const ALL: [StoreFace; 3] = [StoreFace::Home, StoreFace::All, StoreFace::Mine];
 }
 
+impl super::App {
+    /// The catalogue landed (or failed, with the reason as
+    /// the status line): keep the apps + installed ids.
+    pub fn set_store_catalog(
+        &mut self,
+        apps: Vec<skyward_net::store::App>,
+        installed: Vec<String>,
+        status: String,
+    ) {
+        self.state.store_apps = apps;
+        self.state.store_installed = installed;
+        self.state.store_status = status;
+        self.state.store_busy = false;
+        self.refresh();
+    }
+
+    /// Download progress for the app being installed.
+    pub fn set_store_progress(&mut self, id: &str, share: f32) {
+        self.state.store_progress = Some((id.to_string(), share.clamp(0.0, 1.0)));
+        self.refresh();
+    }
+
+    /// An install finished: `pending` is the saved path of a
+    /// zip/update still waiting for the owner's explicit
+    /// confirm before the installer is handed it.
+    pub fn store_installed_done(&mut self, id: &str, pending: Option<String>, status: String) {
+        if !self.state.store_installed.iter().any(|i| i == id) {
+            self.state.store_installed.push(id.to_string());
+        }
+        self.state.store_pending = pending.map(|path| (id.to_string(), path));
+        self.state.store_progress = None;
+        self.state.store_busy = false;
+        self.state.store_status = status;
+        self.refresh();
+    }
+
+    /// An install/uninstall/load failed or was cancelled.
+    pub fn store_failed(&mut self, status: String) {
+        self.state.store_progress = None;
+        self.state.store_busy = false;
+        self.state.store_status = status;
+        self.refresh();
+    }
+
+    /// An uninstall finished.
+    pub fn store_uninstalled_done(&mut self, id: &str, status: String) {
+        self.state.store_installed.retain(|i| i != id);
+        if self
+            .state
+            .store_pending
+            .as_ref()
+            .is_some_and(|(p, _)| p == id)
+        {
+            self.state.store_pending = None;
+        }
+        self.state.store_busy = false;
+        self.state.store_status = status;
+        self.refresh();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -35,6 +96,26 @@ mod tests {
     const H: u32 = 800;
     const PPD: f32 = 2.0;
 
+    fn seed_catalog(app: &mut App) {
+        let mk = |id: &str, name: &str, featured: bool| skyward_net::store::App {
+            id: id.into(),
+            name: name.into(),
+            description: "desc".into(),
+            category: "壁纸".into(),
+            version: "1.0".into(),
+            size: 1000,
+            sha256: "a".repeat(64),
+            url: format!("https://store.ovo1179.loc.cc/packages/{id}.png"),
+            kind: skyward_net::store::Kind::Wallpaper,
+            featured,
+        };
+        app.set_store_catalog(
+            vec![mk("a", "星空壁纸", true), mk("b", "晚霞壁纸", false)],
+            vec!["a".to_string()],
+            "ovo1179 商店".to_string(),
+        );
+    }
+
     /// The three faces are named along the bar at the foot, in the order the
     /// page names them: the front, everything, and the phone's own. A touch
     /// turns to the face it names and leaves the page there.
@@ -42,6 +123,7 @@ mod tests {
     fn the_three_faces_along_the_foot_turn_the_page_to_each() {
         let (f, i) = (fonts(), info());
         let mut app = App::new(Screen::Store, W, H, PPD);
+        seed_catalog(&mut app);
         let acts = |app: &mut App| -> Vec<Action> {
             let frame = app.frame(&f, &i);
             frame
@@ -298,7 +380,10 @@ mod tests {
                     "cell {k} and cell {j} must not overlap"
                 );
             }
-            assert!(!overlap(g.cells[k], button_rect(&t, 0)), "cell {k} must stay clear of the gear");
+            assert!(
+                !overlap(g.cells[k], button_rect(&t, 0)),
+                "cell {k} must stay clear of the gear"
+            );
         }
         // The pill sits within the cell it marks, and within no other.
         assert!(
@@ -326,46 +411,30 @@ mod tests {
         );
     }
 
-    /// The front opens with the recovery's own search bar where the
-    /// recovery's page keeps it — under the large title, above what the
-    /// store would list — and nothing behind it yet: a touch there leaves
-    /// the page, the face and the phone alone.
+    /// The front and All carry a real search field (media49):
+    /// a touch opens the keyboard, and the catalogue rows
+    /// behind it open their detail.
     #[test]
-    fn the_front_carries_the_search_bar_with_nothing_behind_it() {
+    fn the_front_carries_a_working_search_bar() {
         let (f, i) = (fonts(), info());
-        let mut app = App::new(Screen::Store, W, H, PPD);
-        let t = app.theme();
+        // A phone-tall panel: at H the list rows fall past the foot.
+        let mut app = App::new(Screen::Store, W, H * 2, PPD);
+        seed_catalog(&mut app);
         let frame = app.frame(&f, &i);
-        let bar = frame
-            .hits
-            .iter()
-            .find(|h| h.action == Action::Idle)
-            .expect("the front carries a search bar")
-            .rect;
-        assert_eq!(
-            (bar.y, bar.h),
-            (t.m.content_top, t.m.search_h),
-            "under the title, at the height the recovery's own bar has"
-        );
-        assert_eq!(
-            (bar.x, bar.w),
-            (t.m.margin, t.m.w as f32 - t.m.margin * 2.0),
-            "it reaches the page's sides"
-        );
-
-        let before = frame.canvas.data.clone();
-        let fx = tap_at(&mut app, &f, &i, Action::Idle, 1_000);
         assert!(
-            fx.is_empty(),
-            "a bar with nothing behind it asks for nothing"
+            frame
+                .hits
+                .iter()
+                .any(|h| h.action == Action::StoreSearchToggle),
+            "the front carries a search bar"
         );
+        assert!(
+            frame.hits.iter().any(|h| h.action == Action::StorePick(0)),
+            "the featured row opens its detail"
+        );
+        tap_at(&mut app, &f, &i, Action::StoreSearchToggle, 1_000);
+        assert!(app.state.store_search, "a touch opens the keyboard");
         assert_eq!(app.screen(), Screen::Store, "the page stays where it is");
-        assert_eq!(app.state.store_face, StoreFace::Home, "and on the front");
-        assert_eq!(
-            app.frame(&f, &i).canvas.data,
-            before,
-            "and the page says what it said"
-        );
     }
 
     /// The page calls itself the Aether store; the phone's own face goes
@@ -379,31 +448,43 @@ mod tests {
             let frame = app.frame(&f, &i);
             (frame.title.to_string(), frame.header)
         };
-        assert_eq!(named(&mut app), ("Aether 商店".to_string(), true), "the front carries the store's name");
+        assert_eq!(
+            named(&mut app),
+            ("Aether 商店".to_string(), true),
+            "the front carries the store's name"
+        );
         tap_at(&mut app, &f, &i, Action::StoreFace(StoreFace::All), 1_000);
-        assert_eq!(named(&mut app), ("Aether 商店".to_string(), true), "and so does everything it lists");
+        assert_eq!(
+            named(&mut app),
+            ("Aether 商店".to_string(), true),
+            "and so does everything it lists"
+        );
         tap_at(&mut app, &f, &i, Action::StoreFace(StoreFace::Mine), 2_000);
-        assert_eq!(named(&mut app), (String::new(), false), "the phone's own face has no name yet, and no large type over it");
+        assert_eq!(
+            named(&mut app),
+            ("Aether 商店".to_string(), true),
+            "and so does the phone's own, now it lists real installs"
+        );
     }
 
-    /// Only the front has anything to search, so only the front carries the
-    /// bar. The other two faces are lists with nothing behind them yet, and
-    /// a bar over an empty list would ask for something it cannot answer.
+    /// Home and All search the catalogue; Mine lists installs
+    /// and carries no search bar.
     #[test]
-    fn only_the_front_carries_the_search_bar() {
+    fn home_and_all_carry_the_search_bar_mine_does_not() {
         let (f, i) = (fonts(), info());
         let mut app = App::new(Screen::Store, W, H, PPD);
+        seed_catalog(&mut app);
         let bars = |app: &mut App| {
             app.frame(&f, &i)
                 .hits
                 .iter()
-                .filter(|h| h.action == Action::Idle)
+                .filter(|h| h.action == Action::StoreSearchToggle)
                 .count()
         };
         assert_eq!(bars(&mut app), 1, "the front carries one");
         tap_at(&mut app, &f, &i, Action::StoreFace(StoreFace::All), 1_000);
-        assert_eq!(bars(&mut app), 0, "everything it lists carries none");
+        assert_eq!(bars(&mut app), 1, "everything it lists carries one too");
         tap_at(&mut app, &f, &i, Action::StoreFace(StoreFace::Mine), 2_000);
-        assert_eq!(bars(&mut app), 0, "and neither does the phone's own");
+        assert_eq!(bars(&mut app), 0, "the phone's own carries none");
     }
 }

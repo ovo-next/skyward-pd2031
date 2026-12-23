@@ -1,4 +1,23 @@
-/* media46: the log re-sent 2026-12-20 (asmoday_1_4yfm) is
+/* media49: SOUND PROVEN on media48 (ovo heard it). MATRIX46
+ * seg7 prep is the winning amp start: calibrate=1 (seg6, alone
+ * still Stopped), then mono Stop 0->1->0, mono mute 0, SmartPA
+ * 1->0, MI2S Clock ON, SmartPA 0->1 -> dsp-state=Init complete
+ * before seg7 listened, audible from there; the matrix ate the
+ * first ~35 s and ADDA_DL_GAIN was maxed, hence "first seconds
+ * silent, then very loud, no volume control". media49 runs that
+ * sequence BEFORE feeding song samples on every play whose
+ * dsp-state is not already "Init complete" (calibrate first,
+ * bounded poll ~3 s), so the song starts at its start. MATRIX46
+ * is opt-in only now (WPE_AUDIO_MATRIX46=1). Volume: percent
+ * 0..100 from /tmp/skyward-music-volume (the UI writes its
+ * persisted media volume there; polled live per chunk), else
+ * WPE_AUDIO_VOLUME, else 53 (= media volume 8/15). Software
+ * gain (percent/100)^2 in the sample path (default ~28%
+ * amplitude) + ADDA_DL_GAIN set to the same percent of its
+ * range, 300 ms fade-in per play. Browser stays muted
+ * (tinyalsasink rank 0). No HAL, no pcm_writei, no boot beep.
+ *
+ * media46: the log re-sent 2026-12-20 (asmoday_1_4yfm) is
  * byte-identical to media44's asmoday_3_u3xn (same MD5), so
  * media45 (GD source, queue prev/next, paging, cnt deep search,
  * MATRIX45) is still UNTESTED -- not failed. media46 keeps all
@@ -246,7 +265,7 @@
 #include <tinyalsa/mixer.h>
 #include <tinyalsa/pcm.h>
 
-#define BUILD_TAG "media47"
+#define BUILD_TAG "media49"
 #define MINIMP3_IMPLEMENTATION
 #include "vendor/minimp3.h"
 #define DR_WAV_IMPLEMENTATION
@@ -281,6 +300,56 @@ static void hal_optin_warn(const char *where) {
           "prepare_to_wait_event deref 0x8); proceeding only "
           "because explicitly requested", where);
 }
+/* media49 volume: percent 0..100, default 53 = the UI media
+ * volume's 8/15 steps. The UI writes its persisted media volume
+ * to /tmp/skyward-music-volume on every change; the player polls
+ * it per chunk, so the music-page slider and the volume keys act
+ * live without restarting the song. WPE_AUDIO_VOLUME seeds the
+ * percent where no file stands yet. Software gain is
+ * (percent/100)^2 (perceptual; default ~28% amplitude, not the
+ * media48 blast), ramped across each chunk so a change does not
+ * zipper, with a 300 ms fade-in armed per play. ADDA_DL_GAIN is
+ * set from the same percent in apply_speaker_route and again
+ * when the percent changes mid-song. */
+static int read_first_line(const char *path, char *buf, size_t sz);
+static long long elapsed_ms(void);
+#define VOLUME_FILE "/tmp/skyward-music-volume"
+static int g_vol_percent = 53;
+static int g_vol_adda_dirty = 1;
+static double g_gain_cur = -1.0;
+static int g_fade_armed = 1;
+static unsigned long long g_fade_total, g_fade_done;
+static int volume_clamp(long v) {
+    return v < 0 ? 0 : v > 100 ? 100 : (int)v;
+}
+static void volume_init(void) {
+    const char *env = getenv("WPE_AUDIO_VOLUME");
+    if (env && *env) g_vol_percent = volume_clamp(atol(env));
+    char buf[32];
+    if (read_first_line(VOLUME_FILE, buf, sizeof(buf)) == 0 &&
+        buf[0])
+        g_vol_percent = volume_clamp(atol(buf));
+    g_vol_adda_dirty = 1;
+    g_fade_armed = 1;
+    logf_("volume: percent=%d gain=%.3f (file=%s env=%s)",
+          g_vol_percent,
+          (g_vol_percent / 100.0) * (g_vol_percent / 100.0),
+          VOLUME_FILE, env ? env : "-");
+}
+static void volume_poll(void) {
+    char buf[32];
+    if (read_first_line(VOLUME_FILE, buf, sizeof(buf)) != 0 ||
+        !buf[0])
+        return;
+    int v = volume_clamp(atol(buf));
+    if (v == g_vol_percent) return;
+    logf_("volume: percent %d->%d gain=%.3f elapsed_ms=%lld",
+          g_vol_percent, v, (v / 100.0) * (v / 100.0),
+          elapsed_ms());
+    g_vol_percent = v;
+    g_vol_adda_dirty = 1;
+}
+
 /* Result files: /data/wpe when the bundle dir exists (browser run),
  * else /tmp (ramdisk run from Skyward before decrypt). */
 static const char *result_dir(void) {
@@ -2423,6 +2492,36 @@ static void afe_dsp_off_and_narrow(struct mixer *mx) {
           "dl1_kept=%d (I2S3+ADDA_DL only) cleared=%d",
           dsp_present, dsp_off, kept, cleared);
 }
+/* media49: ADDA_DL_GAIN from the volume percent, overriding
+ * the route heuristic that maxed it (media48 blast). The mono
+ * MUSIC_48000 volume range is 0..0, useless; this plus the
+ * software gain are the levers. */
+static void adda_gain_apply_mx(struct mixer *mx) {
+    unsigned n = mixer_get_num_ctls(mx);
+    for (unsigned i = 0; i < n; i++) {
+        struct mixer_ctl *ctl = mixer_get_ctl(mx, i);
+        if (!ctl) continue;
+        const char *name = mixer_ctl_get_name(ctl);
+        if (!name || !name_has(name, "adda_dl_gain")) continue;
+        if (mixer_ctl_get_type(ctl) != MIXER_CTL_TYPE_INT) continue;
+        int lo = mixer_ctl_get_range_min(ctl);
+        int hi = mixer_ctl_get_range_max(ctl);
+        int target = lo + (int)((long long)(hi - lo) *
+                                g_vol_percent / 100);
+        unsigned nv = mixer_ctl_get_num_values(ctl);
+        if (!nv) nv = 1;
+        int rc = 0;
+        for (unsigned vi = 0; vi < nv; vi++) {
+            int r = mixer_ctl_set_value(ctl, vi, target);
+            if (r) rc = r;
+        }
+        logf_("volume: '%s' ->%d (range %d..%d, percent=%d) rc=%d",
+              name, target, lo, hi, g_vol_percent, rc);
+    }
+    g_vol_adda_dirty = 0;
+}
+static void adda_gain_apply(void); /* after mixer_open_card */
+
 /* media34 explicit speaker path, shared by first route and
  * post-open reapply: DL1 -> I2S3 (MTK_SPK_I2S_OUT_TYPE=3) ->
  * tfa SmartPA, plus DL1 -> ADDA_DL for the codec HP path. */
@@ -2481,6 +2580,7 @@ static void apply_speaker_route(struct mixer *mx) {
               "range %d..%d set=%d rc=%d now=%d", lo, hi, hi,
               rc, mixer_ctl_get_value(mv, 0));
     }
+    adda_gain_apply_mx(mx);
 }
 
 static void mixer_dump_and_route(void) {
@@ -2681,6 +2781,12 @@ static struct mixer *mixer_open_card(void) {
     struct mixer *mx = mixer_open((unsigned)card);
     if (!mx) logf_("tfa44 mixer_open(%d) FAILED", card);
     return mx;
+}
+static void adda_gain_apply(void) {
+    struct mixer *mx = mixer_open_card();
+    if (!mx) { g_vol_adda_dirty = 0; return; }
+    adda_gain_apply_mx(mx);
+    mixer_close(mx);
 }
 /* SmartPA off -> MI2S clock on -> SmartPA on: clock present
  * before amp power-up (kernel: check_Mtp PLL powerdown /
@@ -3595,6 +3701,83 @@ static void tfa46_inventory(void) {
         ap_closedir(dd);
         logf_("tfa46 etc %s audio-ish shown=%d", dirs[i], shown);
     }
+}
+
+/* ---- media49: the winning amp start ---------------------------
+ * Proven on media48: MATRIX46 seg6 calibrate=1 alone left
+ * dsp-state=Stopped; seg7 prep (mono Stop 0->1->0, mono mute 0,
+ * SmartPA 1->0, MI2S Clock ON, SmartPA 0->1) reached
+ * dsp-state=Init complete before seg7 listened and stayed
+ * there, audible. Run that exact sequence BEFORE feeding song
+ * samples (DMA/clock already live from the consumes check, as
+ * in the matrix), on every play whose dsp-state is not already
+ * "Init complete" -- a track change into a running amp skips it
+ * and does not pop. dsp-state=1 write is a proven EINVAL dead
+ * end and is not repeated. Bounded: calibrate child cap 3 s,
+ * Init-complete poll ~3 s; on timeout the song still plays
+ * (silent if the amp never came up) rather than hanging. */
+static int dsp_state_read(char *buf, size_t sz) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/dsp-state",
+             tfa_debugfs_dir());
+    if (read_first_line(path, buf, sz) != 0) {
+        snprintf(buf, sz, "?");
+        return -1;
+    }
+    return 0;
+}
+static void amp_start_winning(void) {
+    char dsp[128];
+    dsp_state_read(dsp, sizeof(dsp));
+    logf_("amp49: dsp-state=%s elapsed_ms=%lld", dsp,
+          elapsed_ms());
+    if (strstr(dsp, "Init complete")) {
+        logf_("amp49: already Init complete, sequence skipped");
+        return;
+    }
+    long long t0 = now_ms();
+    tfa46_debugfs_write("calibrate", "1");
+    struct mixer *mx = mixer_open_card();
+    if (mx) {
+        ctl_force_put(mx, "mono Stop", "0");
+        ctl_force_put(mx, "mono Stop", "1");
+        mixer_close(mx);
+    }
+    usleep(120000);
+    mx = mixer_open_card();
+    if (mx) {
+        ctl_force_put(mx, "mono Stop", "0");
+        ctl_force_put(mx, "mono mute", "0");
+        ctl_force_put(mx, "SmartPA Switch", "0");
+        mixer_close(mx);
+    }
+    usleep(60000);
+    mx = mixer_open_card();
+    if (mx) {
+        ctl_force_put(mx, "Vivo MI2S Clock", "ON");
+        ctl_force_put(mx, "SmartPA Switch", "1");
+        mixer_close(mx);
+    }
+    char last[128] = "";
+    long long deadline = now_ms() + 3000;
+    for (;;) {
+        dsp_state_read(dsp, sizeof(dsp));
+        if (strcmp(dsp, last)) {
+            logf_("amp49: dsp-state=%s +%lld ms elapsed_ms=%lld",
+                  dsp, now_ms() - t0, elapsed_ms());
+            snprintf(last, sizeof(last), "%s", dsp);
+        }
+        if (strstr(dsp, "Init complete")) {
+            logf_("amp49: Init complete in %lld ms -- feeding "
+                  "song from its start", now_ms() - t0);
+            return;
+        }
+        if (g_play_stop || now_ms() >= deadline) break;
+        usleep(100000);
+    }
+    logf_("amp49: dsp-state=%s after %lld ms (no Init complete "
+          "in ~3 s) -- playing anyway", dsp, now_ms() - t0);
+    tfa46_state_line("amp49-timeout");
 }
 
 /* ---- media36: HAL route bring-up --------------------------------
@@ -5047,6 +5230,37 @@ static int play_stream_loop(struct decoder *d, struct play_writer *w,
         }
         if (produced == 0) break;
         produced_total += produced;
+        /* media49 volume: poll the control file, ramp the
+         * software gain across this chunk, 300 ms fade-in
+         * armed per play so the first samples never blast. */
+        volume_poll();
+        if (g_vol_adda_dirty) adda_gain_apply();
+        if (g_fade_armed) {
+            g_fade_total = (unsigned long long)w->rate * 300 / 1000;
+            g_fade_done = 0;
+            g_fade_armed = 0;
+            g_gain_cur = 0.0;
+        }
+        {
+            double target = (g_vol_percent / 100.0) *
+                            (g_vol_percent / 100.0);
+            if (g_gain_cur < 0.0) g_gain_cur = target;
+            double step_g = (target - g_gain_cur) / produced;
+            double g = g_gain_cur;
+            for (unsigned i = 0; i < produced; i++) {
+                double fade = 1.0;
+                if (g_fade_done + i < g_fade_total)
+                    fade = (double)(g_fade_done + i) /
+                           (double)g_fade_total;
+                double eff = g * fade;
+                out_buf[i * 2] = (short)(out_buf[i * 2] * eff);
+                out_buf[i * 2 + 1] =
+                    (short)(out_buf[i * 2 + 1] * eff);
+                g += step_g;
+            }
+            g_gain_cur = target;
+            g_fade_done += produced;
+        }
         if (w->write(w->ctx, out_buf, produced) < 0) {
             logf_("play: writer failed after %llu produced frames",
                   produced_total);
@@ -5303,6 +5517,7 @@ static int play_file(const char *path, unsigned start_sec,
     g_t0 = now_ms(); /* media44 MATRIX44 timestamps */
     logf_("play: build=%s file=%s start=%u", BUILD_TAG, path,
           start_sec);
+    volume_init();
     /* media37: re-exec self with the fixed LD_LIBRARY_PATH so
      * dlopen(audio.primary) resolves its system libs (bionic
      * reads the variable at linker init). exec keeps our pid,
@@ -5554,7 +5769,8 @@ static int play_file(const char *path, unsigned start_sec,
         struct mmap_writer mw = { &out, out.frames_written };
         struct play_writer pw = { &mw, mmap_writer_write,
                                   mmap_progress_frames, NULL, out.rate };
-        /* media46 audible matrix, once per boot, explicit play
+        /* media46 audible matrix, opt-in only since media49
+         * (WPE_AUDIO_MATRIX46=1), once per boot, explicit play
          * only, ~4 s song per segment on the consuming stream.
          * Each segment is ISOLATED: setup, listen, teardown
          * restore, dsp-state readback (media45 segments were
@@ -5562,8 +5778,11 @@ static int play_file(const char *path, unsigned start_sec,
          * probes (debugfs dsp-state=1, calibrate=1, forked +
          * bounded). No HAL, no pcm_writei, no boot beep. */
         int rc = 0;
-        if (access("/tmp/skyward-matrix46-done", F_OK) != 0 &&
-            !env_off("WPE_AUDIO_MATRIX46")) {
+        /* media49: MATRIX46 did its job (seg7 prep won); normal
+         * playback runs amp_start_winning instead and the song
+         * starts at its start. Matrix only on explicit opt-in. */
+        if (env_on("WPE_AUDIO_MATRIX46") &&
+            access("/tmp/skyward-matrix46-done", F_OK) != 0) {
             int mfd = open("/tmp/skyward-matrix46-done",
                            O_WRONLY | O_CREAT | O_TRUNC, 0644);
             if (mfd >= 0) close(mfd);
@@ -5661,6 +5880,8 @@ static int play_file(const char *path, unsigned start_sec,
                 return 0;
             }
         }
+        if (rc != -1 && !g_play_stop)
+            amp_start_winning();
         if (rc != -1)
             rc = play_stream_loop(&d, &pw, start_sec, &dur_sec);
         unsigned long long played = mmap_progress_frames(&mw);

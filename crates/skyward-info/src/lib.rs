@@ -28,7 +28,7 @@ pub const SWEX_VERSION: &str = "0.1.7";
 /// the music page, and mirrored in audio-probe logs, so a log file
 /// identifies its build unambiguously (the media44 log was re-sent
 /// as if it were media45, which had never been tested).
-pub const BUILD_TAG: &str = "media48";
+pub const BUILD_TAG: &str = "media49";
 
 /// The version as the About page says it: this extension's, and in
 /// brackets the Skyward release underneath.
@@ -102,7 +102,10 @@ impl DeviceInfo {
             battery,
             slot: None,
             snapshot: SnapshotState::None,
-            boot: Boot { unlocked: None, verified: None },
+            boot: Boot {
+                unlocked: None,
+                verified: None,
+            },
         }
     }
 }
@@ -243,7 +246,10 @@ const SERVICES: &str = "init.svc.";
 /// The properties exported with the logs as the phone has them set, in the
 /// order of their names.
 pub fn reported_props() -> Vec<(String, String)> {
-    let mut set: Vec<(String, String)> = REPORTED_PROPS.iter().filter_map(|name| Some((name.to_string(), prop(name)?))).collect();
+    let mut set: Vec<(String, String)> = REPORTED_PROPS
+        .iter()
+        .filter_map(|name| Some((name.to_string(), prop(name)?)))
+        .collect();
     set.extend(skyward_sys::props(SERVICES));
     set.sort();
     set
@@ -271,13 +277,27 @@ impl DeviceInfo {
             ("panel", self.panel.map(|(w, h)| format!("{w}x{h}"))),
             ("system", self.os_version.clone()),
             ("android", self.android.clone()),
-            ("security patch", self.security_patch.map(|p| format!("{:04}-{:02}-{:02}", p.year, p.month, p.day))),
+            (
+                "security patch",
+                self.security_patch
+                    .map(|p| format!("{:04}-{:02}-{:02}", p.year, p.month, p.day)),
+            ),
             ("kernel", self.kernel.clone()),
             ("storage", self.storage.map(storage)),
-            ("battery", self.battery.as_ref().map(|b| format!("{}%, {:?}", b.level, b.charge))),
+            (
+                "battery",
+                self.battery
+                    .as_ref()
+                    .map(|b| format!("{}%, {:?}", b.level, b.charge)),
+            ),
             ("slot", self.slot.map(|slot| slot.letter().to_string())),
             ("update", Some(format!("{:?}", self.snapshot))),
-            ("bootloader", self.boot.unlocked.map(|unlocked| if unlocked { "unlocked" } else { "locked" }.to_string())),
+            (
+                "bootloader",
+                self.boot
+                    .unlocked
+                    .map(|unlocked| if unlocked { "unlocked" } else { "locked" }.to_string()),
+            ),
             ("verified boot", self.boot.verified.clone()),
         ];
         let mut text = format!("Skyward {VERSION}\n");
@@ -312,7 +332,9 @@ pub fn kept_records(folder: &Path) -> Result<Vec<PathBuf>> {
     let mut records = Vec::new();
     for entry in entries {
         let entry = entry.with_context(|| format!("list {}", folder.display()))?;
-        let kind = entry.file_type().with_context(|| format!("look at {}", entry.path().display()))?;
+        let kind = entry
+            .file_type()
+            .with_context(|| format!("look at {}", entry.path().display()))?;
         if kind.is_file() {
             records.push(entry.path());
         }
@@ -353,7 +375,10 @@ pub fn collect_with(cfg: &DeviceConfig, battery: Option<Battery>) -> Result<Devi
         android: system.get("ro.build.version.release"),
         locale: system.get("ro.product.locale"),
         time_zone: system.get(TIME_ZONE).filter(|zone| !zone.is_empty()),
-        security_patch: system.get("ro.build.version.security_patch").map(|s| s.parse()).transpose()?,
+        security_patch: system
+            .get("ro.build.version.security_patch")
+            .map(|s| s.parse())
+            .transpose()?,
         kernel: Some(kernel_release()?),
         storage: Some(storage()?),
         battery,
@@ -785,7 +810,10 @@ mod tests {
             model: "Xiaomi 13 Ultra".into(),
             codename: "ishtar".into(),
             soc: None,
-            cpu: Some(Cpu { cores: 8, max_khz: Some(3_187_200) }),
+            cpu: Some(Cpu {
+                cores: 8,
+                max_khz: Some(3_187_200),
+            }),
             ram_kib: Some(15_472_464),
             panel: Some((1440, 3200)),
             screen: Some(6.73),
@@ -793,52 +821,96 @@ mod tests {
             android: Some("16".into()),
             locale: Some("zh-CN".into()),
             time_zone: Some("Asia/Shanghai".into()),
-            security_patch: Some(PatchLevel { year: 2026, month: 4, day: 1 }),
+            security_patch: Some(PatchLevel {
+                year: 2026,
+                month: 4,
+                day: 1,
+            }),
             kernel: None,
-            storage: Some(Storage { total: 494_384_795_648, free: None }),
+            storage: Some(Storage {
+                total: 494_384_795_648,
+                free: None,
+            }),
             battery: None,
             slot: Some(Slot::B),
             snapshot: SnapshotState::Merging,
-            boot: Boot { unlocked: Some(true), verified: Some("orange".into()) },
+            boot: Boot {
+                unlocked: Some(true),
+                verified: Some("orange".into()),
+            },
         };
-        let props = [("init.svc.logd".to_string(), "running".to_string()), ("ro.bootmode".to_string(), "recovery".to_string())];
+        let props = [
+            ("init.svc.logd".to_string(), "running".to_string()),
+            ("ro.bootmode".to_string(), "recovery".to_string()),
+        ];
         let report = info.report(&props);
         let lines: Vec<&str> = report.lines().collect();
-        assert_eq!(lines, [
-            &format!("Skyward {VERSION}"),
-            "model: Xiaomi 13 Ultra",
-            "codename: ishtar",
-            "cpu: 8 cores, up to 3187200 kHz",
-            "ram: 15472464 KiB",
-            "panel: 1440x3200",
-            "system: OS3.0.305.0.WMACNXM",
-            "android: 16",
-            "security patch: 2026-04-01",
-            "storage: 494384795648 bytes",
-            "slot: B",
-            "update: Merging",
-            "bootloader: unlocked",
-            "verified boot: orange",
-            "",
-            "[init.svc.logd]: [running]",
-            "[ro.bootmode]: [recovery]",
-        ]);
-        assert!(!info.report(&[]).contains("\n\n"), "with no properties, the phone's details alone");
-        let named: Vec<&str> = REPORTED_PROPS.into_iter().filter(|name| name.contains("serial")).collect();
-        assert!(named.is_empty(), "no property that tells one phone from another is exported");
-        assert!(REPORTED_PROPS.is_sorted(), "in the order they are exported in");
+        assert_eq!(
+            lines,
+            [
+                &format!("Skyward {VERSION}"),
+                "model: Xiaomi 13 Ultra",
+                "codename: ishtar",
+                "cpu: 8 cores, up to 3187200 kHz",
+                "ram: 15472464 KiB",
+                "panel: 1440x3200",
+                "system: OS3.0.305.0.WMACNXM",
+                "android: 16",
+                "security patch: 2026-04-01",
+                "storage: 494384795648 bytes",
+                "slot: B",
+                "update: Merging",
+                "bootloader: unlocked",
+                "verified boot: orange",
+                "",
+                "[init.svc.logd]: [running]",
+                "[ro.bootmode]: [recovery]",
+            ]
+        );
+        assert!(
+            !info.report(&[]).contains("\n\n"),
+            "with no properties, the phone's details alone"
+        );
+        let named: Vec<&str> = REPORTED_PROPS
+            .into_iter()
+            .filter(|name| name.contains("serial"))
+            .collect();
+        assert!(
+            named.is_empty(),
+            "no property that tells one phone from another is exported"
+        );
+        assert!(
+            REPORTED_PROPS.is_sorted(),
+            "in the order they are exported in"
+        );
     }
 
     #[test]
     fn the_records_the_kernel_kept_are_the_files_its_folder_shows() {
         let at = tempfile::tempdir().unwrap();
-        assert!(kept_records(&at.path().join("pstore")).unwrap().is_empty(), "a kernel that keeps none shows no folder");
-        assert!(kept_records(at.path()).unwrap().is_empty(), "nothing kept across the last restart");
+        assert!(
+            kept_records(&at.path().join("pstore")).unwrap().is_empty(),
+            "a kernel that keeps none shows no folder"
+        );
+        assert!(
+            kept_records(at.path()).unwrap().is_empty(),
+            "nothing kept across the last restart"
+        );
         fs::write(at.path().join("dmesg-ramoops-0"), b"Kernel panic").unwrap();
-        fs::write(at.path().join("console-ramoops-0"), b"the messages up to the restart").unwrap();
+        fs::write(
+            at.path().join("console-ramoops-0"),
+            b"the messages up to the restart",
+        )
+        .unwrap();
         fs::create_dir(at.path().join("folder")).unwrap();
         let records = kept_records(at.path()).unwrap();
-        assert_eq!(records, [at.path().join("console-ramoops-0"), at.path().join("dmesg-ramoops-0")]);
+        assert_eq!(
+            records,
+            [
+                at.path().join("console-ramoops-0"),
+                at.path().join("dmesg-ramoops-0")
+            ]
+        );
     }
 
     #[test]

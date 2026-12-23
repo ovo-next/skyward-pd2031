@@ -41,9 +41,9 @@ use skyward_ui::app::{
     App, Asked, BackupAt, BackupEnd, BackupEntry, BackupRefusal, ClashChoice, DATA_OPENING,
     DATA_PARTITION, DECRYPT_FIRST, DOWNLOADS, Data, DownloadEnd, Effect, EraseStop, FileKind,
     FileOp, FileRow, FileTask, FolderRefused, FsAction, FsRow, Have, Held, INSTALL_UNFINISHED,
-    ItemEnd, ItemState, JobEnd, Keep, Keys, LeftOut, LeftOutWhy, Log, LogSources, Missing, MusicSong,
-    MountFailure, NotUnlocked, Part, PartKind, PartStop, Place, RenameRefused, Screen, Shot,
-    SkywardEnd, SkywardStage, Target, Touch, USB_DRIVE, UsbDrive, UsbLink, Wipe,
+    ItemEnd, ItemState, JobEnd, Keep, Keys, LeftOut, LeftOutWhy, Log, LogSources, Missing,
+    MountFailure, MusicSong, NotUnlocked, Part, PartKind, PartStop, Place, RenameRefused, Screen,
+    Shot, SkywardEnd, SkywardStage, Target, Touch, USB_DRIVE, UsbDrive, UsbLink, Wipe,
 };
 use skyward_ui::fmt::TimeZone;
 use skyward_ui::settings::{Keeper, Kept};
@@ -703,7 +703,13 @@ fn logcat() -> Result<Vec<u8>> {
 /// storage before the next — so it runs on the export thread, never the
 /// pages'; `progress` is told each step done of the steps there are, the
 /// phone's details and then each log, as it goes.
-fn export_logs(logs: &[Log], device: &str, into: &Path, zone: &TimeZone, progress: &mut dyn FnMut(usize, usize)) -> Result<PathBuf> {
+fn export_logs(
+    logs: &[Log],
+    device: &str,
+    into: &Path,
+    zone: &TimeZone,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<PathBuf> {
     let total = logs.len() + 1;
     let mut done = 0;
     let mut step = |progress: &mut dyn FnMut(usize, usize)| {
@@ -780,7 +786,9 @@ enum LogExportEvent {
 /// Start `work`, an export of the logs, on a thread of its own, so the
 /// pages neither wait on logcat nor on each file's sync to storage.
 /// What it tells comes back as events for the loop to take.
-fn start_log_export(work: impl FnOnce(&mut dyn FnMut(usize, usize)) -> Result<PathBuf> + Send + 'static) -> Result<skyward_sys::worker::Worker<LogExportEvent>> {
+fn start_log_export(
+    work: impl FnOnce(&mut dyn FnMut(usize, usize)) -> Result<PathBuf> + Send + 'static,
+) -> Result<skyward_sys::worker::Worker<LogExportEvent>> {
     skyward_sys::worker::Worker::start("logs", move |tell| {
         let told = tell.clone();
         let mut progress = move |done, total| {
@@ -1887,7 +1895,6 @@ struct WpeWork {
     temporary: bool,
 }
 
-
 /// Songs in the phone's music folders: mp3/flac/wav the mmap player
 /// can decode, gathered a few folders deep from the usual places
 /// shared storage keeps them, sorted by name.
@@ -1904,7 +1911,9 @@ fn scan_music() -> Vec<MusicSong> {
         if depth > 3 || out.len() >= 500 {
             return;
         }
-        let Ok(entries) = fs::read_dir(dir) else { return };
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
@@ -1915,10 +1924,7 @@ fn scan_music() -> Vec<MusicSong> {
                 continue;
             };
             let lower = name.to_ascii_lowercase();
-            if lower.ends_with(".mp3")
-                || lower.ends_with(".flac")
-                || lower.ends_with(".wav")
-            {
+            if lower.ends_with(".mp3") || lower.ends_with(".flac") || lower.ends_with(".wav") {
                 let song = MusicSong {
                     name: name.to_string(),
                     path: path.to_string_lossy().into_owned(),
@@ -2140,6 +2146,10 @@ struct Pages<'a> {
     music_child: Option<std::process::Child>,
     /// Online music work (search/stream) reporting back.
     music_rx: Option<std::sync::mpsc::Receiver<MusicMsg>>,
+    /// Aether store work (catalogue/download) reporting back.
+    store_rx: Option<std::sync::mpsc::Receiver<StoreMsg>>,
+    /// Cancels the running store download.
+    store_cancel: Arc<std::sync::atomic::AtomicBool>,
     /// The file the player is decoding (local, or the stream
     /// cache file), for seek restarts.
     music_file: Option<String>,
@@ -2154,6 +2164,18 @@ struct Pages<'a> {
     music_spawned_at: Option<Instant>,
     music_rapid_exits: u32,
     music_last_spawn: Option<(String, u32, Instant)>,
+    /// media49: the media volume step last written to the
+    /// player's control file, so it is written on change only.
+    music_volume_written: Option<u8>,
+}
+
+/// What Aether store work tells the pages.
+enum StoreMsg {
+    Catalog(Vec<skyward_net::store::App>, Vec<String>, String),
+    Progress(String, f32),
+    Installed(skyward_net::store::App, Option<String>, String),
+    Uninstalled(String, String),
+    Failed(String),
 }
 
 /// What online music work tells the pages.
@@ -2163,7 +2185,10 @@ enum MusicMsg {
     /// An online song resolved (possibly after rotating past
     /// trial clips) and its stream is downloading into `file`:
     /// start the player on it and name it as now playing.
-    PlayFile { file: String, song: MusicSong },
+    PlayFile {
+        file: String,
+        song: MusicSong,
+    },
 }
 
 impl<'a> Pages<'a> {
@@ -2579,12 +2604,15 @@ impl<'a> Pages<'a> {
             drive_at: Instant::now(),
             music_child: None,
             music_rx: None,
+            store_rx: None,
+            store_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             music_file: None,
             music_stream_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             music_dur: 0,
             music_spawned_at: None,
             music_rapid_exits: 0,
             music_last_spawn: None,
+            music_volume_written: None,
         })
     }
 
@@ -2904,6 +2932,7 @@ impl<'a> Pages<'a> {
         self.auto_decrypt()?;
         self.shell_told()?;
         self.music_told();
+        self.store_told();
         self.take_in(drive_told, now)?;
         self.offer_storage(now)
     }
@@ -3222,7 +3251,11 @@ impl<'a> Pages<'a> {
                 .browser
                 .as_ref()
                 .map_or(12, |b| b.present_due_in_ms(monotonic_ms()).min(12) as i32);
-            timeout.min(if self.browser_overlay { 100 } else { due.max(1) })
+            timeout.min(if self.browser_overlay {
+                100
+            } else {
+                due.max(1)
+            })
         } else {
             timeout
         };
@@ -3386,8 +3419,7 @@ impl Pages<'_> {
             // song instead of stopping.
             let online = self.app.music_online_songs();
             let at = online.iter().position(|s| s.path == path).unwrap_or(0);
-            let candidates: Vec<MusicSong> =
-                online.into_iter().skip(at).take(5).collect();
+            let candidates: Vec<MusicSong> = online.into_iter().skip(at).take(5).collect();
             let candidates = if candidates.is_empty() {
                 vec![MusicSong {
                     name: path.to_string(),
@@ -3415,12 +3447,8 @@ impl Pages<'_> {
                         return;
                     }
                     let (source, id) = match song.path.split_once(':') {
-                        Some(("netease", id)) => {
-                            (Source::Netease, id.to_string())
-                        }
-                        Some(("gd", id)) => {
-                            (Source::Gd, id.to_string())
-                        }
+                        Some(("netease", id)) => (Source::Netease, id.to_string()),
+                        Some(("gd", id)) => (Source::Gd, id.to_string()),
                         _ => continue,
                     };
                     let ask = OnlineSong {
@@ -3451,17 +3479,12 @@ impl Pages<'_> {
                         }
                         Ok(Resolved::Url(url)) => {
                             use std::hash::{Hash, Hasher};
-                            let mut hasher =
-                                std::collections::hash_map::DefaultHasher::new();
+                            let mut hasher = std::collections::hash_map::DefaultHasher::new();
                             song.path.hash(&mut hasher);
-                            let file = format!(
-                                "/tmp/skyward-music/{:016x}.mp3",
-                                hasher.finish()
-                            );
+                            let file = format!("/tmp/skyward-music/{:016x}.mp3", hasher.finish());
                             let done = format!("{file}.done");
-                            let cached =
-                                std::fs::metadata(&file).is_ok_and(|m| m.len() > 0)
-                                    && std::path::Path::new(&done).exists();
+                            let cached = std::fs::metadata(&file).is_ok_and(|m| m.len() > 0)
+                                && std::path::Path::new(&done).exists();
                             if !cached {
                                 let _ = std::fs::remove_file(&done);
                                 let stream_tx = tx.clone();
@@ -3470,8 +3493,7 @@ impl Pages<'_> {
                                 let target = std::path::PathBuf::from(&file);
                                 let label = source.label();
                                 std::thread::spawn(move || {
-                                    let agent =
-                                        skyward_net::http::agent(stream_servers);
+                                    let agent = skyward_net::http::agent(stream_servers);
                                     let mut last = 0u64;
                                     let result = skyward_net::music::stream_to(
                                         &agent,
@@ -3481,18 +3503,16 @@ impl Pages<'_> {
                                         &mut |done_b, total| {
                                             if done_b / (256 * 1024) != last {
                                                 last = done_b / (256 * 1024);
-                                                let _ = stream_tx.send(
-                                                    MusicMsg::Status(if total > 0 {
+                                                let _ = stream_tx.send(MusicMsg::Status(
+                                                    if total > 0 {
                                                         format!(
                                                             "在线播放中（已缓冲 {}%）· {label}",
                                                             done_b * 100 / total
                                                         )
                                                     } else {
-                                                        format!(
-                                                            "在线播放中… · {label}"
-                                                        )
-                                                    }),
-                                                );
+                                                        format!("在线播放中… · {label}")
+                                                    },
+                                                ));
                                             }
                                         },
                                     );
@@ -3500,11 +3520,9 @@ impl Pages<'_> {
                                         let _ = skyward_sys::kmsg(&format!(
                                             "music: stream failed: {e:#}"
                                         ));
-                                        let _ = stream_tx.send(MusicMsg::Status(
-                                            format!(
-                                                "在线流失败：{e:#}（检查 WiFi/网络）"
-                                            ),
-                                        ));
+                                        let _ = stream_tx.send(MusicMsg::Status(format!(
+                                            "在线流失败：{e:#}（检查 WiFi/网络）"
+                                        )));
                                     }
                                 });
                             }
@@ -3529,13 +3547,42 @@ impl Pages<'_> {
                     }
                 }
                 let _ = tx.send(MusicMsg::Status(
-                    "这几首取流失败，换个关键词或点后面的歌试试"
-                        .to_string(),
+                    "这几首取流失败，换个关键词或点后面的歌试试".to_string(),
                 ));
             });
             return;
         }
         self.music_play_file(path, 0);
+    }
+
+    /// media49: hand the persisted media volume (0..15 steps,
+    /// the music page slider / volume keys / panel) to the
+    /// player as a percent in its control file. The player polls
+    /// it per chunk and gains in software, so a change sounds at
+    /// once without restarting the song; written before spawn
+    /// and on every change while playing (`music_told`).
+    fn music_volume_file(&mut self) {
+        let step = self.app.state.media_volume.min(15);
+        if self.music_volume_written == Some(step) {
+            return;
+        }
+        let percent = step as u32 * 100 / 15;
+        match std::fs::write(
+            "/tmp/skyward-music-volume",
+            format!("{percent}\n"),
+        ) {
+            Ok(()) => {
+                self.music_volume_written = Some(step);
+                let _ = skyward_sys::kmsg(&format!(
+                    "music: volume step {step}/15 -> {percent}% to player"
+                ));
+            }
+            Err(e) => {
+                let _ = skyward_sys::kmsg(&format!(
+                    "music: volume file write failed: {e}"
+                ));
+            }
+        }
     }
 
     fn music_play_file(&mut self, file: &str, start_sec: u32) {
@@ -3549,9 +3596,7 @@ impl Pages<'_> {
         };
         if let Some((f, sec, at)) = &self.music_last_spawn {
             if f == file && *sec == start_sec && at.elapsed().as_secs() < 2 {
-                let _ = skyward_sys::kmsg(
-                    "music: spawn debounced (identical play <2s)",
-                );
+                let _ = skyward_sys::kmsg("music: spawn debounced (identical play <2s)");
                 return;
             }
         }
@@ -3567,9 +3612,9 @@ impl Pages<'_> {
             }
             self.music_rapid_exits = 0;
         }
-        self.music_last_spawn =
-            Some((file.to_string(), start_sec, Instant::now()));
+        self.music_last_spawn = Some((file.to_string(), start_sec, Instant::now()));
         self.music_file = Some(file.to_string());
+        self.music_volume_file();
         match std::process::Command::new("/system/bin/audio-probe")
             .arg("play")
             .arg(file)
@@ -3587,10 +3632,210 @@ impl Pages<'_> {
                 self.music_child = Some(child);
             }
             Err(e) => {
-                let _ = skyward_sys::kmsg(&format!(
-                    "music: cannot start player for {file}: {e}"
-                ));
+                let _ = skyward_sys::kmsg(&format!("music: cannot start player for {file}: {e}"));
                 self.app.music_ended();
+            }
+        }
+    }
+
+    /// Fetch the Aether catalogue from ovo1179 on a thread;
+    /// results land via `store_told`.
+    fn store_load(&mut self) {
+        let servers = self.servers.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.store_rx = Some(rx);
+        std::thread::spawn(move || {
+            let agent = skyward_net::http::agent_timed(
+                servers,
+                Duration::from_secs(8),
+                Duration::from_secs(15),
+            );
+            let msg = match skyward_net::store::fetch_catalog(&agent) {
+                Ok(catalog) => {
+                    let reg = skyward_net::store::Registry::load(Path::new(
+                        skyward_net::store::STORE_DIR,
+                    ));
+                    let installed: Vec<String> =
+                        reg.installed.iter().map(|i| i.id.clone()).collect();
+                    let status = format!("ovo1179 商店 · {} 个应用", catalog.apps.len());
+                    StoreMsg::Catalog(catalog.apps, installed, status)
+                }
+                Err(e) => {
+                    let full = format!("{e:#}");
+                    let _ = skyward_sys::kmsg(&format!("store: catalogue failed: {full}"));
+                    StoreMsg::Failed(format!(
+                        "商店加载失败：{full}（检查 WiFi 是否已连，再点重试）"
+                    ))
+                }
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
+    /// Download, hash-verify and install one store app on a
+    /// thread. Zip/update kinds only download + verify here;
+    /// the installer is handed the file solely after the
+    /// owner's confirm tap on the detail page.
+    fn store_install(&mut self, app: skyward_net::store::App) {
+        let servers = self.servers.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.store_rx = Some(rx);
+        self.store_cancel
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let cancel = self.store_cancel.clone();
+        std::thread::spawn(move || {
+            let msg = (|| -> StoreMsg {
+                // No decrypted /data, no store: refuse plainly
+                // instead of installing into RAM.
+                let dir = Path::new(skyward_net::store::STORE_DIR);
+                if std::fs::create_dir_all(dir).is_err() || !crate::wpe_test::data_writable() {
+                    return StoreMsg::Failed(
+                        "数据分区还没解密，商店装不了东西。先解密 /data 再来。".to_string(),
+                    );
+                }
+                let dest = skyward_net::store::install_path(&app);
+                let agent = skyward_net::http::agent_timed(
+                    servers,
+                    Duration::from_secs(8),
+                    Duration::from_secs(30),
+                );
+                let id = app.id.clone();
+                let tx2 = tx.clone();
+                let mut last = 0.0f32;
+                let fetched = skyward_net::download::fetch(
+                    &agent,
+                    &app.url,
+                    &dest,
+                    &skyward_net::download::Sum::Sha256(app.sha256.clone()),
+                    Some(app.size),
+                    &cancel,
+                    &mut |progress| {
+                        let (done, total) = match progress {
+                            skyward_net::download::Progress::Checking { done, total }
+                            | skyward_net::download::Progress::Downloading { done, total } => {
+                                (done, total)
+                            }
+                        };
+                        let share = if total > 0 {
+                            done as f32 / total as f32
+                        } else {
+                            0.0
+                        };
+                        if (share - last).abs() > 0.02 || share >= 1.0 {
+                            last = share;
+                            let _ = tx2.send(StoreMsg::Progress(id.clone(), share));
+                        }
+                    },
+                );
+                if let Err(e) = fetched {
+                    let full = format!("{e:#}");
+                    let _ = skyward_sys::kmsg(&format!("store: install {} failed: {full}", app.id));
+                    // A hash mismatch never leaves the file in
+                    // place (download::fetch renames only on a
+                    // verified digest); say so plainly.
+                    return StoreMsg::Failed(format!("下载/校验失败，已拒绝安装：{full}"));
+                }
+                let mut reg = skyward_net::store::Registry::load(dir);
+                reg.record(&app, &dest);
+                if let Err(e) = reg.save(dir) {
+                    return StoreMsg::Failed(format!("装好了但记录没写上：{e:#}"));
+                }
+                let pending = if app.kind.needs_confirm() {
+                    Some(dest.to_string_lossy().into_owned())
+                } else {
+                    None
+                };
+                let status = match app.kind {
+                    skyward_net::store::Kind::Wallpaper => {
+                        format!("{} 已下载，正在设为桌面壁纸…", app.name)
+                    }
+                    skyward_net::store::Kind::Zip => {
+                        format!("{} 已下载并校验通过，点「确认刷入」才进安装页", app.name)
+                    }
+                    skyward_net::store::Kind::Update => format!(
+                        "{} 已下载并校验通过，点「确认安装更新」才进安装页",
+                        app.name
+                    ),
+                    skyward_net::store::Kind::Music => {
+                        format!("{} 已装到 /sdcard/Music", app.name)
+                    }
+                    skyward_net::store::Kind::Book => {
+                        format!("{} 已装到 /sdcard/Books", app.name)
+                    }
+                };
+                StoreMsg::Installed(app, pending, status)
+            })();
+            let _ = tx.send(msg);
+        });
+    }
+
+    /// Remove an installed store app's file + registry entry.
+    fn store_uninstall(&mut self, app: skyward_net::store::App) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.store_rx = Some(rx);
+        std::thread::spawn(move || {
+            let dir = Path::new(skyward_net::store::STORE_DIR);
+            let mut reg = skyward_net::store::Registry::load(dir);
+            let msg = match reg.forget(&app.id) {
+                Some(installed) => {
+                    let _ = std::fs::remove_file(&installed.path);
+                    match reg.save(dir) {
+                        Ok(()) => {
+                            StoreMsg::Uninstalled(app.id.clone(), format!("{} 已卸载", app.name))
+                        }
+                        Err(e) => StoreMsg::Failed(format!("卸载记录没写上：{e:#}")),
+                    }
+                }
+                None => StoreMsg::Failed("这个应用不在已安装记录里".to_string()),
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
+    /// Store work reporting back: catalogue, progress,
+    /// install/uninstall outcomes. A wallpaper install is
+    /// applied here, on the UI thread, through the same
+    /// custom-wallpaper path the personalization page uses.
+    fn store_told(&mut self) {
+        let msgs: Vec<StoreMsg> = match self.store_rx.as_ref() {
+            Some(rx) => rx.try_iter().collect(),
+            None => return,
+        };
+        for msg in msgs {
+            match msg {
+                StoreMsg::Catalog(apps, installed, status) => {
+                    self.app.set_store_catalog(apps, installed, status)
+                }
+                StoreMsg::Progress(id, share) => self.app.set_store_progress(&id, share),
+                StoreMsg::Installed(app, pending, status) => {
+                    if app.kind == skyward_net::store::Kind::Wallpaper {
+                        let path = skyward_net::store::install_path(&app);
+                        let applied = (|| -> Result<()> {
+                            let bytes = std::fs::read(&path)?;
+                            let picture = Canvas::from_png_bounded(
+                                &bytes,
+                                Canvas::WALLPAPER_MAX_SIDE,
+                                Canvas::WALLPAPER_MAX_PIXELS,
+                            )
+                            .context("wallpaper is not a PNG the phone can hold")?;
+                            stored::write_bytes(&custom_wallpaper_path(true), &bytes)
+                                .context("wallpaper was not kept")?;
+                            self.app.state.desk_wallpaper =
+                                skyward_ui::app::CUSTOM_WALLPAPER_KEY.to_string();
+                            self.app.set_wallpaper(picture);
+                            Ok(())
+                        })();
+                        let status = match applied {
+                            Ok(()) => format!("{} 已设为桌面壁纸", app.name),
+                            Err(e) => format!("壁纸下载好了但没设上：{e:#}"),
+                        };
+                        self.app.store_installed_done(&app.id, pending, status);
+                    } else {
+                        self.app.store_installed_done(&app.id, pending, status);
+                    }
+                }
+                StoreMsg::Uninstalled(id, status) => self.app.store_uninstalled_done(&id, status),
+                StoreMsg::Failed(status) => self.app.store_failed(status),
             }
         }
     }
@@ -3612,10 +3857,7 @@ impl Pages<'_> {
             );
             let msg = match skyward_net::music::search(&agent, &query) {
                 Ok(found) => {
-                    let source = found
-                        .first()
-                        .map(|s| s.source.label())
-                        .unwrap_or("在线");
+                    let source = found.first().map(|s| s.source.label()).unwrap_or("在线");
                     let songs: Vec<MusicSong> = found
                         .into_iter()
                         .map(|s| MusicSong {
@@ -3632,26 +3874,17 @@ impl Pages<'_> {
                         // Search lists completely free songs
                         // only, so an empty answer usually
                         // means everything found was VIP/paid.
-                        "没搜到免费版（VIP/付费歌已过滤），换个关键词（歌名/歌手）"
-                            .to_string()
+                        "没搜到免费版（VIP/付费歌已过滤），换个关键词（歌名/歌手）".to_string()
                     } else {
-                        format!(
-                            "{} 首 · {}非官方免费源，点播在线流",
-                            songs.len(),
-                            source
-                        )
+                        format!("{} 首 · {}非官方免费源，点播在线流", songs.len(), source)
                     };
                     MusicMsg::Search(songs, status)
                 }
                 Err(e) => {
                     let full = format!("{e:#}");
-                    let _ = skyward_sys::kmsg(&format!(
-                        "music: search {query:?} failed: {full}"
-                    ));
+                    let _ = skyward_sys::kmsg(&format!("music: search {query:?} failed: {full}"));
                     let lower = full.to_lowercase();
-                    let status = if lower.contains("timeout")
-                        || lower.contains("timed out")
-                    {
+                    let status = if lower.contains("timeout") || lower.contains("timed out") {
                         format!(
                             "搜索超时：源站没在时限内回答（检查 WiFi 是否已连、网络是否通畅），再试一次。详情：{full}"
                         )
@@ -3714,6 +3947,7 @@ impl Pages<'_> {
     /// Reap the player when the song ends on its own, so the
     /// controls stop claiming it is playing.
     fn music_told(&mut self) {
+        self.music_volume_file();
         // Collected first: handling PlayFile starts the player,
         // which borrows self mutably.
         let msgs: Vec<MusicMsg> = match self.music_rx.as_ref() {
@@ -3723,15 +3957,10 @@ impl Pages<'_> {
         {
             for msg in msgs {
                 match msg {
-                    MusicMsg::Search(songs, status) => {
-                        self.app.set_music_online(songs, status)
-                    }
-                    MusicMsg::Status(status) => {
-                        self.app.set_music_online(
-                            self.app.music_online_songs(),
-                            status,
-                        )
-                    }
+                    MusicMsg::Search(songs, status) => self.app.set_music_online(songs, status),
+                    MusicMsg::Status(status) => self
+                        .app
+                        .set_music_online(self.app.music_online_songs(), status),
                     MusicMsg::PlayFile { file, song } => {
                         self.music_dur = song.dur_sec;
                         self.app.music_now_playing(song);
@@ -4143,7 +4372,11 @@ impl Pages<'_> {
     /// meanwhile. Logs that cannot be saved are that report's to say;
     /// the recovery carries on.
     fn logs_told(&mut self, now: u64) {
-        let told = self.log_exporter.as_ref().map(skyward_sys::worker::Worker::events).unwrap_or_default();
+        let told = self
+            .log_exporter
+            .as_ref()
+            .map(skyward_sys::worker::Worker::events)
+            .unwrap_or_default();
         let mut ended = false;
         for ev in told {
             match ev {
@@ -4152,7 +4385,9 @@ impl Pages<'_> {
                     self.app.logs_export_ended();
                     let lang = self.app.state.lang;
                     let said = match &outcome {
-                        Ok(folder) => skyward_ui::fmt::exported(lang, &folder.display().to_string()),
+                        Ok(folder) => {
+                            skyward_ui::fmt::exported(lang, &folder.display().to_string())
+                        }
                         Err(why) => skyward_ui::fmt::export_failed(lang, why),
                     };
                     let _ = skyward_sys::kmsg(&format!("logs export: {said}"));
@@ -4882,9 +5117,18 @@ impl Pages<'_> {
             return Ok(());
         }
         let data_ok = crate::wpe_test::data_writable();
-        if !data_ok && crate::wpe_test::verified(Path::new(crate::wpe_test::TMP_ROOT), &crate::wpe_test::MANIFEST) {
+        if !data_ok
+            && crate::wpe_test::verified(
+                Path::new(crate::wpe_test::TMP_ROOT),
+                &crate::wpe_test::MANIFEST,
+            )
+        {
             self.browser_temp_confirms = 0;
-            self.launch_browser(now, None, Path::new(crate::wpe_test::TMP_ROOT).to_path_buf());
+            self.launch_browser(
+                now,
+                None,
+                Path::new(crate::wpe_test::TMP_ROOT).to_path_buf(),
+            );
             return Ok(());
         }
         // Downloading into the temporary folder (RAM, gone at
@@ -5005,9 +5249,18 @@ impl Pages<'_> {
                     "The browser did not start",
                 );
                 let body = self.app.state.lang.among(
-                    format!("WPE 浏览器没能启动：\n{e:#}\n日志：{}/run.log", root.display()),
-                    format!("WPE 瀏覽器沒能啟動：\n{e:#}\n日誌：{}/run.log", root.display()),
-                    format!("The WPE browser could not start:\n{e:#}\nLog: {}/run.log", root.display()),
+                    format!(
+                        "WPE 浏览器没能启动：\n{e:#}\n日志：{}/run.log",
+                        root.display()
+                    ),
+                    format!(
+                        "WPE 瀏覽器沒能啟動：\n{e:#}\n日誌：{}/run.log",
+                        root.display()
+                    ),
+                    format!(
+                        "The WPE browser could not start:\n{e:#}\nLog: {}/run.log",
+                        root.display()
+                    ),
                 );
                 let rows = vec![vec![
                     (tri("重试", "重試", "Retry"), Action::BrowserRetry),
@@ -5173,7 +5426,11 @@ impl Pages<'_> {
                 let rows = retry_rows(tri("重试", "重試", "Retry"));
                 self.app.show_browser_prompt(title, body, rows, now);
             }
-            End::NoSpace { needed, free, temporary } => {
+            End::NoSpace {
+                needed,
+                free,
+                temporary,
+            } => {
                 let title: Text = tri("空间不足", "空間不足", "Not enough room");
                 let needed_mb = needed / 1_000_000;
                 let free_mb = free / 1_000_000;
@@ -5281,7 +5538,10 @@ impl Pages<'_> {
             Effect::Browser => self.start_browser(now)?,
             Effect::BrowserCancel => self.cancel_browser_work(now),
             Effect::BrowserRetry => self.retry_browser(now)?,
-            Effect::BrowserTempConfirm => { self.browser_temp_confirms = self.browser_temp_confirms.saturating_add(1); self.start_browser(now)?; }
+            Effect::BrowserTempConfirm => {
+                self.browser_temp_confirms = self.browser_temp_confirms.saturating_add(1);
+                self.start_browser(now)?;
+            }
             Effect::FactoryReset { keep, systems } => self.reset(keep, systems, now)?,
             Effect::Wipe(chosen) => self.wipe(chosen, now)?,
             Effect::MeasureWipe => self.measure_wipe()?,
@@ -5477,6 +5737,13 @@ impl Pages<'_> {
             Effect::MusicPlay(path) => self.music_play(&path),
             Effect::MusicPause(paused) => self.music_pause(paused),
             Effect::MusicSearch(query) => self.music_search(&query),
+            Effect::StoreLoad => self.store_load(),
+            Effect::StoreInstall(app) => self.store_install(app),
+            Effect::StoreUninstall(app) => self.store_uninstall(app),
+            Effect::StoreCancel => {
+                self.store_cancel
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             Effect::MusicSeek(sec) => self.music_seek(sec),
             Effect::ReadMagiskModules => self
                 .app
@@ -5789,7 +6056,10 @@ impl Pages<'_> {
                     Ok(exporter) => self.log_exporter = Some(exporter),
                     Err(e) => {
                         self.app.logs_export_ended();
-                        self.app.report(&skyward_ui::fmt::export_failed(self.app.state.lang, &format!("{e:#}")), now);
+                        self.app.report(
+                            &skyward_ui::fmt::export_failed(self.app.state.lang, &format!("{e:#}")),
+                            now,
+                        );
                     }
                 }
             }
@@ -6718,8 +6988,19 @@ mod tests {
         );
 
         let mut steps = Vec::new();
-        let all = export_logs(&LOGS, &device, &into.join("all"), &TimeZone::UTC, &mut |done, total| steps.push((done, total))).unwrap();
-        assert_eq!(steps, [(1, 5), (2, 5), (3, 5), (4, 5), (5, 5)], "each step is told: the phone's details, then each log");
+        let all = export_logs(
+            &LOGS,
+            &device,
+            &into.join("all"),
+            &TimeZone::UTC,
+            &mut |done, total| steps.push((done, total)),
+        )
+        .unwrap();
+        assert_eq!(
+            steps,
+            [(1, 5), (2, 5), (3, 5), (4, 5), (5, 5)],
+            "each step is told: the phone's details, then each log"
+        );
         assert_eq!(fs::read_to_string(all.join("device.txt")).unwrap(), device);
         assert!(!fs::read(all.join("recovery.log")).unwrap().is_empty());
         assert!(!fs::read(all.join("kernel.log")).unwrap().is_empty());
@@ -6737,7 +7018,14 @@ mod tests {
             kept => assert_eq!(names_in(&all.join(KEPT_RECORDS)).len(), kept),
         }
 
-        let one = export_logs(&[Log::Kernel], &device, &into.join("one"), &TimeZone::UTC, &mut |_, _| {}).unwrap();
+        let one = export_logs(
+            &[Log::Kernel],
+            &device,
+            &into.join("one"),
+            &TimeZone::UTC,
+            &mut |_, _| {},
+        )
+        .unwrap();
         assert_eq!(
             names_in(&one),
             ["device.txt", "kernel.log"],
@@ -6757,7 +7045,8 @@ mod tests {
             gone.recv().unwrap();
             progress(2, 2);
             Ok(PathBuf::from("/skyward/run/logs/test"))
-        }).unwrap();
+        })
+        .unwrap();
         let mut told = Vec::new();
         // The first step arrives while the work is still held.
         for _ in 0..1000 {
@@ -6767,7 +7056,10 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
-        assert!(matches!(told.as_slice(), [LogExportEvent::Progress(1, 2)]), "its first step, and no end yet");
+        assert!(
+            matches!(told.as_slice(), [LogExportEvent::Progress(1, 2)]),
+            "its first step, and no end yet"
+        );
         go.send(()).unwrap();
         for _ in 0..1000 {
             told.extend(exporter.events());

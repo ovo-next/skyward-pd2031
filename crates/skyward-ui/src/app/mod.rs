@@ -14,7 +14,7 @@ use crate::font::Fonts;
 use crate::geom::Rect;
 use crate::glow::{self, GlowClock};
 use crate::icons;
-use crate::lang::{same, Lang, Text};
+use crate::lang::{Lang, Text, same};
 use crate::line::Line;
 use crate::motion::{self, Spring};
 use crate::pages::{self, Band, Ctx, PersonalPick};
@@ -27,11 +27,14 @@ use crate::texts;
 use crate::theme::Theme;
 use crate::widgets::{self, Bar, Bolt, Cap, Layer, WlanMark};
 use skyward_info::DeviceInfo;
-use skyward_install::{Candidate as FlashCandidate, Event, ImageKind, Outcome, Place as FlashPlace, Reflash, Refusal, Stage, Target as FlashTarget};
+use skyward_install::{
+    Candidate as FlashCandidate, Event, ImageKind, Outcome, Place as FlashPlace, Reflash, Refusal,
+    Stage, Target as FlashTarget,
+};
 use skyward_net::download::{Failure, Progress};
 use skyward_net::github::{Build, Newest};
 use skyward_net::release::{Release, Unanswered};
-use skyward_net::saved::{Saved, SavedNetworks, SSID_MAX};
+use skyward_net::saved::{SSID_MAX, Saved, SavedNetworks};
 use skyward_net::supplicant::Security;
 use skyward_net::wlan::{Joined, Network, Power, Stage as Joining, Traffic, Wlan};
 use skyward_systems::{Other, Overview, Who};
@@ -516,6 +519,26 @@ pub enum Action {
     /// Show this face of the Aether store: the front, everything it lists,
     /// or what the phone already has.
     StoreFace(StoreFace),
+    /// Open this catalogue app's detail (by id).
+    StorePick(usize),
+    /// Close the store detail back to the list.
+    StoreDetailBack,
+    /// Download + install the detail app (zip/update kinds
+    /// only download here; flashing needs StoreConfirmFlash).
+    StoreInstall,
+    /// The owner confirmed: hand the downloaded zip/update
+    /// to the installer. Never reached without this tap.
+    StoreConfirmFlash,
+    /// Uninstall the detail app.
+    StoreUninstall,
+    /// Cancel the running store download.
+    StoreCancel,
+    /// Load (or reload) the catalogue over WiFi.
+    StoreRetry,
+    /// Filter the All face to this category (empty = all).
+    StoreCategory(usize),
+    /// Open/close the store search keyboard.
+    StoreSearchToggle,
     /// Show this face of the clock: the stopwatch, or the timer.
     ClockFace(ClockFace),
     /// Start the face shown counting, or stop it where it is.
@@ -617,7 +640,9 @@ pub enum Action {
     SaveText,
     /// Leave the file the editor shows with its changes not saved: after
     /// saving them, or without them.
-    LeaveEditor { save: bool },
+    LeaveEditor {
+        save: bool,
+    },
     /// Open the page of the permissions of the entry the file page shows.
     OpenPermissions,
     /// Turn this permission bit of the entry the file page shows on or off.
@@ -887,6 +912,15 @@ pub enum Effect {
     /// Search free online music for these words, telling the
     /// player with [`App::set_music_online`].
     MusicSearch(String),
+    /// Fetch the Aether catalogue + installed registry,
+    /// telling the page with [`App::set_store_catalog`].
+    StoreLoad,
+    /// Download, hash-verify and install this store app.
+    StoreInstall(skyward_net::store::App),
+    /// Remove this installed store app's files + registry.
+    StoreUninstall(skyward_net::store::App),
+    /// Cancel the running store download.
+    StoreCancel,
     /// Restart the playing song at this second.
     MusicSeek(u32),
     /// Read what the boot control holds of the slots, telling it with
@@ -927,7 +961,10 @@ pub enum Effect {
     /// did not open with [`App::unlock_failed`]; a wait the phone's secure
     /// hardware told the length of is kept, and told again with
     /// [`App::held_off`] as the recovery starts and as the phone wakes.
-    Unlock { user: u32, code: String },
+    Unlock {
+        user: u32,
+        code: String,
+    },
     /// Hand the USB port back from fastboot to adb, bring up what the
     /// recovery runs from the slot's partitions, then show its pages with
     /// [`App::enter_recovery`].
@@ -935,7 +972,10 @@ pub enum Effect {
     /// Carry out a factory reset that leaves `keep` of internal storage
     /// and, with `systems`, the second system, telling how it goes with
     /// [`App::erase_at`] and [`App::erase_ended`].
-    FactoryReset { keep: Keep, systems: bool },
+    FactoryReset {
+        keep: Keep,
+        systems: bool,
+    },
     /// Erase what the wipe page has chosen, telling how it goes with
     /// [`App::erase_at`], [`App::erase_progress`] and [`App::erase_ended`].
     Wipe(Vec<Wipe>),
@@ -961,17 +1001,31 @@ pub enum Effect {
     TermInput(Vec<u8>),
     /// Copy or move entries into a folder; with no choice made yet, names
     /// taken there are told with [`App::file_clash`] instead of going on.
-    Paste { op: FileOp, paths: Vec<String>, into: String, clash: Option<ClashChoice> },
+    Paste {
+        op: FileOp,
+        paths: Vec<String>,
+        into: String,
+        clash: Option<ClashChoice>,
+    },
     /// Give an entry a new name; how it went comes back with
     /// [`App::renamed`].
-    Rename { path: String, name: String },
+    Rename {
+        path: String,
+        name: String,
+    },
     /// Make a folder of this name in the folder `into`; how it went comes
     /// back with [`App::folder_made`], after the folder is listed again.
-    MakeFolder { into: String, name: String },
+    MakeFolder {
+        into: String,
+        name: String,
+    },
     /// Make an empty file of this name in the folder `into`; how it went
     /// comes back with [`App::file_made`], after the folder is listed
     /// again.
-    MakeFile { into: String, name: String },
+    MakeFile {
+        into: String,
+        name: String,
+    },
     /// Give an entry these permission bits; how it went comes back with
     /// [`App::mode_set`].
     SetMode {
@@ -985,7 +1039,10 @@ pub enum Effect {
     /// Write `bytes` as the contents of the file at `path`, which keeps
     /// what it has beside them; how it went comes back with
     /// [`App::text_saved`].
-    SaveText { path: String, bytes: Vec<u8> },
+    SaveText {
+        path: String,
+        bytes: Vec<u8>,
+    },
     /// Delete entries, folders whole.
     Delete(Vec<String>),
     /// Stop the work on files under way.
@@ -1005,11 +1062,17 @@ pub enum Effect {
     /// [`App::part_at`], [`App::part_ended`] and [`App::part_work_ended`];
     /// making the data partition afresh as another filesystem is a factory
     /// reset, which tells as erasing tells.
-    Filesystem { name: String, action: FsAction },
+    Filesystem {
+        name: String,
+        action: FsAction,
+    },
     /// Save the logs chosen, with what is known of the phone, into a
     /// folder of their own in internal storage or the temporary folder,
     /// saying where with [`App::report`].
-    ExportLogs { logs: Vec<Log>, storage: bool },
+    ExportLogs {
+        logs: Vec<Log>,
+        storage: bool,
+    },
     /// Look which of the logs that are not always there the phone has
     /// now, telling with [`App::set_log_sources`].
     ReadLogSources,
@@ -1018,7 +1081,14 @@ pub enum Effect {
     /// it where they were typed, telling how it goes with
     /// [`App::backup_started`], [`App::backup_plan`], [`App::backup_at`]
     /// and [`App::backup_ended`].
-    Backup { parts: [bool; 5], place: Place, compress: bool, verify: bool, name: Option<String>, note: Option<String> },
+    Backup {
+        parts: [bool; 5],
+        place: Place,
+        compress: bool,
+        verify: bool,
+        name: Option<String>,
+        note: Option<String>,
+    },
     /// Restore the parts ticked of the backup in the folder `name` of
     /// `place`, telling how it goes as a backup does.
     Restore {
@@ -1034,11 +1104,19 @@ pub enum Effect {
     },
     /// Delete the backup in the folder `name` of `place`, telling how it
     /// went with [`App::backup_deleted`].
-    DeleteBackup { place: Place, name: String },
+    DeleteBackup {
+        place: Place,
+        name: String,
+    },
     /// Call the backup in the folder `folder` of `place` `name` and note
     /// `note` of it, either none for a backup with none, telling how it
     /// went with [`App::backup_named`]. Its folder keeps its name.
-    NameBackup { place: Place, folder: String, name: Option<String>, note: Option<String> },
+    NameBackup {
+        place: Place,
+        folder: String,
+        name: Option<String>,
+        note: Option<String>,
+    },
     /// Stop the backup under way, or the check before a restore.
     StopBackup,
     /// Read where the update stands, telling it with [`App::set_update`].
@@ -1050,7 +1128,13 @@ pub enum Effect {
     /// Join a network, one that was `hidden` from the scans as it was
     /// joined before among them; once it is joined, what it was joined
     /// with comes back with [`App::wlan_joined`].
-    JoinWlan { ssid: Vec<u8>, name: String, security: Security, password: Secret, hidden: bool },
+    JoinWlan {
+        ssid: Vec<u8>,
+        name: String,
+        security: Security,
+        password: Secret,
+        hidden: bool,
+    },
     LeaveWlan,
     /// Ask the update server for the newest system, telling what it
     /// answered with [`App::update_checked`].
@@ -1189,21 +1273,36 @@ enum Drag {
     },
     /// Scrolling a terminal's screen back through what the shell wrote, or
     /// the editor's text, `carry` being the part of a row not yet scrolled.
-    History { last: f32, carry: f32, pitch: f32 },
+    History {
+        last: f32,
+        carry: f32,
+        pitch: f32,
+    },
     /// Moving an end of the editor's selection by its handle: how far the
     /// finger is from the middle of the row's end it holds, where the
     /// finger is on the page, and when the text next scrolls under a
     /// finger held past the card's first or last row.
-    Handle { off: (f32, f32), at: (f32, f32), next: u64 },
+    Handle {
+        off: (f32, f32),
+        at: (f32, f32),
+        next: u64,
+    },
     /// Dragging the mark that shows how far down its text the editor's
     /// view stands, held `grab` below the mark's top.
-    Thumb { grab: f32 },
+    Thumb {
+        grab: f32,
+    },
     /// Moving a field's cursor along its text: the field as the page
     /// showed it when the finger came down, where the finger is across
     /// the page, which way the field has text out of sight past the end
     /// the finger is beyond (true for before what it shows), and when
     /// the cursor next moves on a character that way.
-    Caret { field: widgets::TextBox, x: f32, past: Option<bool>, next: u64 },
+    Caret {
+        field: widgets::TextBox,
+        x: f32,
+        past: Option<bool>,
+        next: u64,
+    },
     Pattern,
     /// A finger that landed just after the panel lit; nothing it does
     /// counts until it lifts.
@@ -2193,9 +2292,13 @@ pub struct App {
 
 impl App {
     pub fn new(start: Screen, w: u32, h: u32, px_per_dp: f32) -> Self {
-        let split = crate::theme::is_split(w, h, px_per_dp).then(|| split::Split::new(w, h, px_per_dp));
+        let split =
+            crate::theme::is_split(w, h, px_per_dp).then(|| split::Split::new(w, h, px_per_dp));
         let stack = if split.is_some() && start == Screen::Home {
-            vec![(Screen::Home, 0.0, Focus::Unset), (Screen::About, 0.0, Focus::Unset)]
+            vec![
+                (Screen::Home, 0.0, Focus::Unset),
+                (Screen::About, 0.0, Focus::Unset),
+            ]
         } else {
             vec![(start, 0.0, Focus::Unset)]
         };
@@ -2524,10 +2627,20 @@ impl App {
         let darkens = self.row_press.map(|p| p.rise).filter(|&rise| rise > now);
         let easing = self.bright.moving(now).then_some(now + BACKLIGHT_STEP_MS);
         let held = match self.drag {
-            Drag::Press { action: Some(Action::OpenEntry(_)), at, .. } => Some(at + LONG_PRESS_MS),
-            Drag::Press { action: None, at, .. } if self.screen() == Screen::Editor => Some(at + LONG_PRESS_MS),
+            Drag::Press {
+                action: Some(Action::OpenEntry(_)),
+                at,
+                ..
+            } => Some(at + LONG_PRESS_MS),
+            Drag::Press {
+                action: None, at, ..
+            } if self.screen() == Screen::Editor => Some(at + LONG_PRESS_MS),
             Drag::Handle { at, off, next } if self.handle_past(off, at).is_some() => Some(next),
-            Drag::Caret { past: Some(_), next, .. } => Some(next),
+            Drag::Caret {
+                past: Some(_),
+                next,
+                ..
+            } => Some(next),
             // The icons held up where a background's cards would stand: the
             // tick at the end of the hold is what answers, so the loop is
             // woken for it. Short of the mark nothing is waited for, or a
@@ -2577,7 +2690,11 @@ impl App {
         let ticking = (self.display_on && busy).then(|| now + clock::step(&self.state.clock, now));
         // A sidebar with a count of its own on it asks for the frame that
         // count lands on, as the page's own badges do.
-        let sidebar = self.split.as_ref().filter(|_| self.split_active()).and_then(|sp| sp.has_deadline(now));
+        let sidebar = self
+            .split
+            .as_ref()
+            .filter(|_| self.split_active())
+            .and_then(|sp| sp.has_deadline(now));
         [
             self.toast.as_ref().map(|t| t.1),
             self.volume_bar,
@@ -2848,7 +2965,13 @@ impl App {
         }
         // The editor's text held long enough has the word under the finger
         // selected, with a tap of the motor.
-        if let Drag::Press { action: None, x, y, at, .. } = self.drag
+        if let Drag::Press {
+            action: None,
+            x,
+            y,
+            at,
+            ..
+        } = self.drag
             && self.screen() == Screen::Editor
             && now >= at + LONG_PRESS_MS
         {
@@ -2861,17 +2984,36 @@ impl App {
             && now >= next
             && let Some(rows) = self.handle_past(off, at)
         {
-            self.drag = Drag::Handle { off, at, next: now + HANDLE_SCROLL_MS };
+            self.drag = Drag::Handle {
+                off,
+                at,
+                next: now + HANDLE_SCROLL_MS,
+            };
             self.pull_handle(rows, off, at);
         }
         // A field's cursor held past the end of the field moves on through
         // the text out of sight there, a character at a time.
-        if let Drag::Caret { past: Some(_), next, .. } = self.drag
+        if let Drag::Caret {
+            past: Some(_),
+            next,
+            ..
+        } = self.drag
             && now >= next
         {
             self.creep_caret(now);
         }
-        if let Some((key, Press::Power { spot: Spot { stop: Stop::Hit(Action::OpenEntry(i)), .. }, at, .. })) = self.button
+        if let Some((
+            key,
+            Press::Power {
+                spot:
+                    Spot {
+                        stop: Stop::Hit(Action::OpenEntry(i)),
+                        ..
+                    },
+                at,
+                ..
+            },
+        )) = self.button
             && now >= at + LONG_PRESS_MS
         {
             self.button = Some((key, Press::Spent));
@@ -2958,7 +3100,12 @@ impl App {
             self.dirty = true;
         }
         self.tick_lock(now);
-        if self.blink_at(now).is_some_and(|(on, _)| on != self.caret_shown) || self.morph.is_some() || self.turn.is_some() {
+        if self
+            .blink_at(now)
+            .is_some_and(|(on, _)| on != self.caret_shown)
+            || self.morph.is_some()
+            || self.turn.is_some()
+        {
             self.dirty = true;
         }
         if self
@@ -3046,7 +3193,16 @@ impl App {
         let max = self.max_scroll();
         let hard_bounce = self.theme().m.dp(HARD_BOUNCE_DP);
         let mut s = self.top().1;
-        if scroll::tick(&mut s, &mut self.fling, &mut self.bounce, &mut self.seek, self.frame.as_ref(), max, hard_bounce, now) {
+        if scroll::tick(
+            &mut s,
+            &mut self.fling,
+            &mut self.bounce,
+            &mut self.seek,
+            self.frame.as_ref(),
+            max,
+            hard_bounce,
+            now,
+        ) {
             self.top_mut().1 = s;
             self.dirty = true;
         }

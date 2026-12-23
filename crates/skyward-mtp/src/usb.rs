@@ -626,7 +626,24 @@ impl Port {
                 return Err(e).context("wait for the computer");
             }
             if fds[0].revents != 0 {
-                self.control().context("answer the control endpoint")?;
+                // Toggling file transfer off unbinds the function
+                // under a setup transfer: the data phase then
+                // ends short ("failed to fill whole buffer") or
+                // with ENODEV/ESHUTDOWN. That is the function
+                // going away, not a fault — mark it gone and
+                // keep waiting for the wake pipe / next bind
+                // instead of ending serving with an error the
+                // log (and the stop path) calls unclean.
+                if let Err(e) = self.control() {
+                    let benign = e.kind() == ErrorKind::UnexpectedEof
+                        || matches!(e.raw_os_error(), Some(19 | 108 | 11));
+                    if !benign {
+                        return Err(e).context("answer the control endpoint");
+                    }
+                    self.mark_gone();
+                    // ep0 may stay readable at EOF; do not spin.
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
             }
             if fds[1].revents != 0 {
                 return Ok(false);

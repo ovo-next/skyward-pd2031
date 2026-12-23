@@ -399,6 +399,30 @@ pub struct State {
     /// Which of the Aether store's three faces the page shows: the front,
     /// everything it lists, or what the phone already has.
     pub store_face: StoreFace,
+    /// The Aether catalogue as last fetched (media49); empty
+    /// until the store page first loads it over WiFi.
+    pub store_apps: Vec<skyward_net::store::App>,
+    /// Ids the registry on /data says are installed.
+    pub store_installed: Vec<String>,
+    /// The store's status line: loading, offline, errors.
+    pub store_status: String,
+    /// Whether a catalogue load or a download is running.
+    pub store_busy: bool,
+    /// Download progress of the app being installed: id and
+    /// the share done, 0..=1.
+    pub store_progress: Option<(String, f32)>,
+    /// The app whose detail the page shows, by catalogue id.
+    pub store_detail: Option<String>,
+    /// The store search words, typed on the page keyboard.
+    pub store_query: Line,
+    /// The category the All face is filtered to; empty = all.
+    pub store_category: String,
+    /// A downloaded zip/update waiting for the owner's
+    /// explicit confirm before the installer is handed it:
+    /// (app id, saved path).
+    pub store_pending: Option<(String, String)>,
+    /// Whether the store search keyboard stands open.
+    pub store_search: bool,
     /// The clock's own state: which of its two faces the page shows.
     pub clock: Clock,
     /// The sound the timer's end makes: the key of one of the sounds the
@@ -612,6 +636,16 @@ impl Default for State {
             tasks_face: TasksFace::Process,
             perf: skyward_info::perf::Reading::default(),
             store_face: StoreFace::Home,
+            store_apps: Vec::new(),
+            store_installed: Vec::new(),
+            store_status: String::new(),
+            store_busy: false,
+            store_progress: None,
+            store_detail: None,
+            store_query: Line::default(),
+            store_category: String::new(),
+            store_pending: None,
+            store_search: false,
             clock: Clock::default(),
             timer_sound: DEFAULT_TIMER_SOUND.to_string(),
             clock_ticking: true,
@@ -672,7 +706,9 @@ impl State {
     /// those that read take.
     pub fn storage_backups(&self) -> (usize, u64) {
         let there = self.backups.iter().filter(|b| b.place == Place::Storage);
-        there.fold((0, 0), |(n, bytes), b| (n + 1, bytes + b.held.as_ref().map_or(0, |h| h.size)))
+        there.fold((0, 0), |(n, bytes), b| {
+            (n + 1, bytes + b.held.as_ref().map_or(0, |h| h.size))
+        })
     }
 
     /// Whether wiping internal storage leaves its backups: there are some,
@@ -684,7 +720,9 @@ impl State {
     /// The second system, where the phone holds one.
     pub fn second_system(&self) -> Option<&Other> {
         match &self.systems {
-            Some(Ok(Overview { other: Some(other), .. })) => Some(other),
+            Some(Ok(Overview {
+                other: Some(other), ..
+            })) => Some(other),
             _ => None,
         }
     }
@@ -692,7 +730,9 @@ impl State {
     /// Whether a factory reset as the page has it set leaves the second
     /// system: there is one, files are kept, and the switch keeps it.
     pub fn keeps_systems(&self) -> bool {
-        self.keep_systems && self.second_system().is_some() && matches!(self.reset_keep, Some(Keep::Storage | Keep::Backups))
+        self.keep_systems
+            && self.second_system().is_some()
+            && matches!(self.reset_keep, Some(Keep::Storage | Keep::Backups))
     }
 
     /// Why the factory reset the page has set does not start yet, where
@@ -701,7 +741,9 @@ impl State {
         match self.reset_keep {
             None => Some(ResetWaits::Choice),
             Some(_) if self.reset_hold.is_some() => Some(ResetWaits::Update),
-            Some(Keep::Storage | Keep::Backups) if !self.data.storage_open() => Some(ResetWaits::Decrypt),
+            Some(Keep::Storage | Keep::Backups) if !self.data.storage_open() => {
+                Some(ResetWaits::Decrypt)
+            }
             Some(_) => None,
         }
     }
@@ -710,7 +752,9 @@ impl State {
     /// they are measured, and how many parts are chosen.
     pub fn wipe_chosen(&self) -> (usize, u64) {
         let chosen = WIPES.iter().zip(self.wipe).filter(|(_, on)| *on);
-        chosen.fold((0, 0), |(n, bytes), (&w, _)| (n + 1, bytes + self.wipe_size(w).unwrap_or(0)))
+        chosen.fold((0, 0), |(n, bytes), (&w, _)| {
+            (n + 1, bytes + self.wipe_size(w).unwrap_or(0))
+        })
     }
 
     /// The bytes wiping `w` frees, once measured: of internal storage, all
@@ -818,9 +862,15 @@ impl State {
     /// lists any and none is picked already, and making a folder or a file
     /// in it.
     pub fn folder_menu_items(&self) -> Vec<Action> {
-        let listed = self.files.entries.as_ref().is_ok_and(|entries| !entries.is_empty());
+        let listed = self
+            .files
+            .entries
+            .as_ref()
+            .is_ok_and(|entries| !entries.is_empty());
         let tick = (listed && self.clip.is_none()).then_some(Action::TickEntries);
-        tick.into_iter().chain([Action::NewFolder, Action::NewFile]).collect()
+        tick.into_iter()
+            .chain([Action::NewFolder, Action::NewFile])
+            .collect()
     }
 
     /// What the list open under the editor's round button offers, from
@@ -828,7 +878,10 @@ impl State {
     /// text, and putting in what was cut or copied, once something was.
     pub fn editor_menu_items(&self) -> Vec<EditAct> {
         let paste = self.text_clip.is_some().then_some(EditAct::Paste);
-        [EditAct::Find, EditAct::Goto, EditAct::SelectAll].into_iter().chain(paste).collect()
+        [EditAct::Find, EditAct::Goto, EditAct::SelectAll]
+            .into_iter()
+            .chain(paste)
+            .collect()
     }
 
     /// Whether the phone has the page `screen`: the WLAN page where the

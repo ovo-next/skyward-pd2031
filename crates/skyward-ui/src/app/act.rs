@@ -1,7 +1,7 @@
 //! What a control does once it is tapped, typed on or swiped.
 
-use crate::texts;
 use super::*;
+use crate::texts;
 
 /// What the owner is told where the picture they picked for a wallpaper is
 /// not a PNG: the runtime decodes nothing else, so the wallpaper stays as
@@ -32,7 +32,10 @@ impl App {
                 return self.arrive_at(s);
             }
             Action::NotReady(tag) => {
-                return vec![Effect::Stop { code: NOT_READY, reason: Some(tag) }];
+                return vec![Effect::Stop {
+                    code: NOT_READY,
+                    reason: Some(tag),
+                }];
             }
             Action::Browser => return vec![Effect::Browser],
             Action::BrowserCancel => return vec![Effect::BrowserCancel],
@@ -104,9 +107,7 @@ impl App {
                 {
                     self.state.music_online_status =
                         "正在搜索 GD音乐台（非官方免费源）…".to_string();
-                    return vec![Effect::MusicSearch(
-                        self.state.music_query.to_string(),
-                    )];
+                    return vec![Effect::MusicSearch(self.state.music_query.to_string())];
                 }
             }
             Action::MusicOnlinePick(at) => {
@@ -136,8 +137,7 @@ impl App {
                     self.state.music_current = Some(at);
                     self.state.music_playing = true;
                     self.state.music_pos_sec = 0;
-                    self.state.music_dur_sec =
-                        self.state.music_songs[at].dur_sec;
+                    self.state.music_dur_sec = self.state.music_songs[at].dur_sec;
                     self.state.music_face = MusicFace::Play;
                     self.refresh();
                     return vec![Effect::MusicPlay(path)];
@@ -155,9 +155,7 @@ impl App {
                 let count = self.state.music_queue.len();
                 if count > 0 {
                     let at = match self.state.music_current {
-                        Some(cur) if action == Action::MusicNext => {
-                            (cur + 1) % count
-                        }
+                        Some(cur) if action == Action::MusicNext => (cur + 1) % count,
                         Some(cur) => (cur + count - 1) % count,
                         None => 0,
                     };
@@ -200,6 +198,83 @@ impl App {
                     self.slide_foot(now, from, to);
                     self.refresh();
                 }
+            }
+            Action::StorePick(at) => {
+                if let Some(app) = self.state.store_apps.get(at) {
+                    self.state.store_detail = Some(app.id.clone());
+                    self.refresh();
+                }
+            }
+            Action::StoreDetailBack => {
+                self.state.store_detail = None;
+                self.refresh();
+            }
+            Action::StoreInstall => {
+                if self.state.store_busy {
+                    return Vec::new();
+                }
+                if let Some(app) = self
+                    .state
+                    .store_detail
+                    .as_ref()
+                    .and_then(|id| self.state.store_apps.iter().find(|a| &a.id == id))
+                    .cloned()
+                {
+                    self.state.store_busy = true;
+                    self.state.store_status = format!("正在下载 {}…", app.name);
+                    self.refresh();
+                    return vec![Effect::StoreInstall(app)];
+                }
+            }
+            Action::StoreConfirmFlash => {
+                // The one explicit confirm a zip/update needs:
+                // only now is the installer handed the file,
+                // and its own swipe-confirm still gates it.
+                if let Some((_, path)) = self.state.store_pending.take() {
+                    self.state.store_detail = None;
+                    self.refresh();
+                    return vec![Effect::InstallPath(path)];
+                }
+            }
+            Action::StoreUninstall => {
+                if self.state.store_busy {
+                    return Vec::new();
+                }
+                if let Some(app) = self
+                    .state
+                    .store_detail
+                    .as_ref()
+                    .and_then(|id| self.state.store_apps.iter().find(|a| &a.id == id))
+                    .cloned()
+                {
+                    self.state.store_busy = true;
+                    self.refresh();
+                    return vec![Effect::StoreUninstall(app)];
+                }
+            }
+            Action::StoreCancel => {
+                return vec![Effect::StoreCancel];
+            }
+            Action::StoreRetry => {
+                if !self.state.store_busy {
+                    self.state.store_busy = true;
+                    self.state.store_status = "正在连接 ovo1179 商店…".to_string();
+                    self.refresh();
+                    return vec![Effect::StoreLoad];
+                }
+            }
+            Action::StoreCategory(at) => {
+                let cats = skyward_net::store::categories(&self.state.store_apps);
+                self.state.store_category = if at == 0 {
+                    String::new()
+                } else {
+                    cats.get(at - 1).cloned().unwrap_or_default()
+                };
+                self.refresh();
+            }
+            Action::StoreSearchToggle => {
+                self.state.store_search = true; // tap opens; Enter/hide closes (down+up must not toggle twice)
+                self.refresh();
             }
             Action::ClockFace(face) => {
                 if self.state.clock.face != face {
@@ -385,7 +460,10 @@ impl App {
                     .as_mut()
                     .expect("the WLAN switch shows on a phone whose WLAN is brought up");
                 let on = matches!(w.power, Power::Off | Power::Failed(_));
-                *w = Wlan { power: if on { Power::Starting } else { Power::Off }, ..Wlan::default() };
+                *w = Wlan {
+                    power: if on { Power::Starting } else { Power::Off },
+                    ..Wlan::default()
+                };
                 self.state.wlan_on = on;
                 self.state.asked_join = None;
                 self.refresh();
@@ -515,7 +593,12 @@ impl App {
                     (texts::common::CANCEL, Action::SheetCancel),
                     (texts::common::OK, Action::SetHomeTitle),
                 ]];
-                self.sheet = Some(dialog::Sheet::asking(texts::arrange::TITLE, rows, field, now));
+                self.sheet = Some(dialog::Sheet::asking(
+                    texts::arrange::TITLE,
+                    rows,
+                    field,
+                    now,
+                ));
                 self.dirty = true;
                 self.stir(now);
             }
@@ -523,7 +606,11 @@ impl App {
             // stands: empty is the one the code names, which is what the
             // page read before anyone typed in it.
             Action::SetHomeTitle => {
-                let typed = self.sheet.as_ref().and_then(|s| s.field.as_ref()).map_or_else(String::new, |f| f.text.trim().to_string());
+                let typed = self
+                    .sheet
+                    .as_ref()
+                    .and_then(|s| s.field.as_ref())
+                    .map_or_else(String::new, |f| f.text.trim().to_string());
                 self.state.home.title = typed;
                 self.close_sheet(now);
                 self.refresh();
@@ -542,7 +629,10 @@ impl App {
             }
             Action::RestoreSettings => return vec![Effect::RestoreSettings],
             Action::WipeItem(item) => {
-                let k = WIPES.iter().position(|&w| w == item).expect("the page offers only what it lists");
+                let k = WIPES
+                    .iter()
+                    .position(|&w| w == item)
+                    .expect("the page offers only what it lists");
                 self.state.wipe[k] = !self.state.wipe[k];
                 self.refresh();
             }
@@ -635,7 +725,10 @@ impl App {
             }
             Action::PickEntry(op) => {
                 let path = self.entry_path();
-                self.state.clip = Some(Clip { op, paths: vec![path] });
+                self.state.clip = Some(Clip {
+                    op,
+                    paths: vec![path],
+                });
                 return self.back(now);
             }
             Action::OpenFolderMenu => {
@@ -650,19 +743,36 @@ impl App {
                 self.close_menu();
                 self.state.new_name.clear();
                 self.state.layer = Layer::Letters;
-                self.open(if action == Action::NewFolder { Screen::NewFolder } else { Screen::NewFile });
+                self.open(if action == Action::NewFolder {
+                    Screen::NewFolder
+                } else {
+                    Screen::NewFile
+                });
             }
             Action::TickEntry(i) => {
                 let name = self.state.files.entry(i).name.clone();
-                let ticked = self.state.ticked.as_mut().expect("an entry is ticked while the folder has its entries ticked");
+                let ticked = self
+                    .state
+                    .ticked
+                    .as_mut()
+                    .expect("an entry is ticked while the folder has its entries ticked");
                 if !ticked.remove(&name) {
                     ticked.insert(name);
                 }
                 self.refresh();
             }
             Action::TickAll => {
-                let entries = self.state.files.entries.as_ref().expect("entries are ticked in a folder that was read");
-                let ticked = self.state.ticked.as_mut().expect("all are ticked while the folder has its entries ticked");
+                let entries = self
+                    .state
+                    .files
+                    .entries
+                    .as_ref()
+                    .expect("entries are ticked in a folder that was read");
+                let ticked = self
+                    .state
+                    .ticked
+                    .as_mut()
+                    .expect("all are ticked while the folder has its entries ticked");
                 if ticked.len() == entries.len() {
                     ticked.clear();
                 } else {
@@ -691,10 +801,18 @@ impl App {
             // folder they are in stay put: they stay picked for another
             // folder.
             Action::Paste => {
-                let clip = self.state.clip.clone().expect("only picked entries are pasted");
+                let clip = self
+                    .state
+                    .clip
+                    .clone()
+                    .expect("only picked entries are pasted");
                 let folder = std::path::Path::new(&self.state.files.path);
                 let named = |path: &String| file_name(path).unwrap_or_else(|| path.clone());
-                let staying = clip.op == FileOp::Move && clip.paths.iter().all(|p| std::path::Path::new(p).parent() == Some(folder));
+                let staying = clip.op == FileOp::Move
+                    && clip
+                        .paths
+                        .iter()
+                        .all(|p| std::path::Path::new(p).parent() == Some(folder));
                 if let Some(around) = clip.paths.iter().find(|p| folder.starts_with(p)) {
                     self.say(&texts::toast::inside_itself(l, named(around)), now);
                 } else if let (true, [one]) = (staying, &clip.paths[..]) {
@@ -702,7 +820,12 @@ impl App {
                 } else if staying {
                     self.say(l.pick(texts::toast::ALL_ALREADY_THERE), now);
                 } else {
-                    return vec![Effect::Paste { op: clip.op, paths: clip.paths, into: self.state.files.path.clone(), clash: None }];
+                    return vec![Effect::Paste {
+                        op: clip.op,
+                        paths: clip.paths,
+                        into: self.state.files.path.clone(),
+                        clash: None,
+                    }];
                 }
             }
             Action::Unpick => {
@@ -710,7 +833,14 @@ impl App {
                 self.refresh();
             }
             Action::RenameEntry => {
-                self.state.new_name = self.state.file.as_ref().expect("the file page shows an entry").name.as_str().into();
+                self.state.new_name = self
+                    .state
+                    .file
+                    .as_ref()
+                    .expect("the file page shows an entry")
+                    .name
+                    .as_str()
+                    .into();
                 self.state.layer = Layer::Letters;
                 self.open(Screen::Rename);
             }
@@ -726,8 +856,15 @@ impl App {
             }
             Action::SaveText | Action::LeaveEditor { save: true } => {
                 self.leaving_saved = action != Action::SaveText;
-                let ed = self.state.editor.as_ref().expect("the editor page shows a file");
-                return vec![Effect::SaveText { path: ed.path.clone(), bytes: ed.bytes() }];
+                let ed = self
+                    .state
+                    .editor
+                    .as_ref()
+                    .expect("the editor page shows a file");
+                return vec![Effect::SaveText {
+                    path: ed.path.clone(),
+                    bytes: ed.bytes(),
+                }];
             }
             Action::LeaveEditor { save: false } => self.leave_editor(),
             Action::OpenPermissions => self.open(Screen::Permissions),
@@ -749,7 +886,9 @@ impl App {
                 self.refresh();
             }
             Action::Resolve(choice) => {
-                let Clash { clip, into, taken, .. } = self.state.clash.take().expect("a choice answers a clash");
+                let Clash {
+                    clip, into, taken, ..
+                } = self.state.clash.take().expect("a choice answers a clash");
                 self.leave(true);
                 self.stack.pop();
                 self.settle_page();
@@ -759,7 +898,12 @@ impl App {
                     self.state.clip = None;
                     return Vec::new();
                 }
-                return vec![Effect::Paste { op: clip.op, paths: clip.paths, into, clash: Some(choice) }];
+                return vec![Effect::Paste {
+                    op: clip.op,
+                    paths: clip.paths,
+                    into,
+                    clash: Some(choice),
+                }];
             }
             Action::StopJob => {
                 let job = self
@@ -842,7 +986,11 @@ impl App {
             }
             Action::NameBackup(field) => self.name_backup(field),
             Action::TypeIntoBackup(field) => {
-                let naming = self.state.naming.as_mut().expect("the fields are on the page that names a backup");
+                let naming = self
+                    .state
+                    .naming
+                    .as_mut()
+                    .expect("the fields are on the page that names a backup");
                 if naming.field != field {
                     naming.field = field;
                     self.refresh();
@@ -1029,10 +1177,28 @@ impl App {
                 let kept = self.state.saved.of(&network).map(|n| n.password.clone());
                 match (network.security, kept) {
                     (Security::Wep, _) => self.say(l.pick(texts::toast::WEP_UNSUPPORTED), now),
-                    (Security::Enterprise, _) => self.say(l.pick(texts::toast::ENTERPRISE_UNSUPPORTED), now),
-                    (_, Some(password)) => return vec![self.join_wlan(network.ssid, network.name, network.security, password, true)],
+                    (Security::Enterprise, _) => {
+                        self.say(l.pick(texts::toast::ENTERPRISE_UNSUPPORTED), now)
+                    }
+                    (_, Some(password)) => {
+                        return vec![self.join_wlan(
+                            network.ssid,
+                            network.name,
+                            network.security,
+                            password,
+                            true,
+                        )];
+                    }
                     (s, None) if s.password() => self.ask_password(network),
-                    (_, None) => return vec![self.join_wlan(network.ssid, network.name, network.security, Secret::default(), false)],
+                    (_, None) => {
+                        return vec![self.join_wlan(
+                            network.ssid,
+                            network.name,
+                            network.security,
+                            Secret::default(),
+                            false,
+                        )];
+                    }
                 }
             }
             Action::NetworkDetails(i) => {
@@ -1049,14 +1215,28 @@ impl App {
             }
             // A network out of range is shown as it was joined.
             Action::SavedDetails(i) => {
-                let Some(kept) = self.state.saved.all().get(i) else { return Vec::new() };
-                self.state.details =
-                    Some(Network { ssid: kept.ssid.clone(), name: kept.name(), signal: 0, frequency: 0, bands: Default::default(), security: kept.security });
+                let Some(kept) = self.state.saved.all().get(i) else {
+                    return Vec::new();
+                };
+                self.state.details = Some(Network {
+                    ssid: kept.ssid.clone(),
+                    name: kept.name(),
+                    signal: 0,
+                    frequency: 0,
+                    bands: Default::default(),
+                    security: kept.security,
+                });
                 self.open(Screen::WlanNetwork);
             }
             Action::OpenJoined | Action::JoinedDetails => {
-                let w = self.state.wlan.as_ref().expect("a network is chosen on a phone whose WLAN is brought up");
-                let Some(j) = w.joined.clone() else { return Vec::new() };
+                let w = self
+                    .state
+                    .wlan
+                    .as_ref()
+                    .expect("a network is chosen on a phone whose WLAN is brought up");
+                let Some(j) = w.joined.clone() else {
+                    return Vec::new();
+                };
                 // As found, where it still is; as it was chosen otherwise.
                 let found = w.networks.iter().find(|n| n.ssid == j.ssid).cloned();
                 let network = found.unwrap_or(Network {
@@ -1075,8 +1255,14 @@ impl App {
                 }
             }
             Action::LeaveNetwork => {
-                let w = self.state.wlan.as_ref().expect("a network is left on a phone whose WLAN is brought up");
-                let Some(ssid) = w.joined.as_ref().map(|j| j.ssid.clone()) else { return Vec::new() };
+                let w = self
+                    .state
+                    .wlan
+                    .as_ref()
+                    .expect("a network is left on a phone whose WLAN is brought up");
+                let Some(ssid) = w.joined.as_ref().map(|j| j.ssid.clone()) else {
+                    return Vec::new();
+                };
                 if !self.state.left.contains(&ssid) {
                     self.state.left.push(ssid);
                 }
@@ -1086,8 +1272,18 @@ impl App {
                 return fx;
             }
             Action::ForgetNetwork => {
-                let ssid = self.state.details.as_ref().expect("a network is forgotten on its details page").ssid.clone();
-                let w = self.state.wlan.as_ref().expect("a network is forgotten on a phone whose WLAN is brought up");
+                let ssid = self
+                    .state
+                    .details
+                    .as_ref()
+                    .expect("a network is forgotten on its details page")
+                    .ssid
+                    .clone();
+                let w = self
+                    .state
+                    .wlan
+                    .as_ref()
+                    .expect("a network is forgotten on a phone whose WLAN is brought up");
                 let joined = w.joined.as_ref().is_some_and(|j| j.ssid == ssid);
                 self.state.saved.forget(&ssid);
                 self.state.left.retain(|left| *left != ssid);
@@ -1100,7 +1296,12 @@ impl App {
             }
             Action::Rescan => return vec![Effect::ScanWlan],
             Action::AddNetwork => {
-                self.state.adding = Some(Adding { name: Line::default(), security: Security::Open, field: Field::Name, choosing: false });
+                self.state.adding = Some(Adding {
+                    name: Line::default(),
+                    security: Security::Open,
+                    field: Field::Name,
+                    choosing: false,
+                });
                 self.state.password.clear();
                 self.state.show_password = false;
                 self.state.layer = Layer::Letters;
@@ -1184,7 +1385,13 @@ impl App {
                     return self.arrive_at(Screen::Wlan);
                 }
                 if !self.state.downloading() {
-                    self.state.download = Some(DownloadJob { progress: None, rate: 0, waiting: false, outcome: None, stopping: false });
+                    self.state.download = Some(DownloadJob {
+                        progress: None,
+                        rate: 0,
+                        waiting: false,
+                        outcome: None,
+                        stopping: false,
+                    });
                     self.refresh();
                     return vec![Effect::Download(release)];
                 }
@@ -1242,7 +1449,13 @@ impl App {
                     return Vec::new();
                 }
                 if !self.state.updating_skyward() {
-                    self.state.skyward_job = Some(SkywardJob { stage: None, rate: 0, waiting: false, outcome: None, stopping: false });
+                    self.state.skyward_job = Some(SkywardJob {
+                        stage: None,
+                        rate: 0,
+                        waiting: false,
+                        outcome: None,
+                        stopping: false,
+                    });
                     self.refresh();
                     return vec![Effect::UpdateSkyward(build)];
                 }
@@ -1315,13 +1528,18 @@ impl App {
         // A card that asks for words takes them first: it stands over the
         // page, and the page's own field is not the one being typed into.
         if self.sheet.as_ref().is_some_and(|s| s.field.is_some()) {
-            return self.sheet.as_mut().and_then(|s| s.field.as_mut()).map(|f| &mut f.text);
+            return self
+                .sheet
+                .as_mut()
+                .and_then(|s| s.field.as_mut())
+                .map(|f| &mut f.text);
         }
         Some(match self.screen() {
             Screen::Search => &mut self.state.search,
             Screen::Music if self.state.music_filter == MusicFilter::Online => {
                 &mut self.state.music_query
             }
+            Screen::Store => &mut self.state.store_query,
             Screen::Editor => return self.state.editor.as_mut().and_then(Editor::bar_field),
             Screen::Rename | Screen::NewFolder | Screen::NewFile => &mut self.state.new_name,
             Screen::WlanPassword => &mut self.state.password,
@@ -1374,9 +1592,17 @@ impl App {
         // `typing` names. The lock's code is a string of its own.
         let editor_text = self.screen() == Screen::Editor
             && self.sheet.as_ref().is_none_or(|s| s.field.is_none())
-            && self.state.editor.as_ref().is_some_and(|ed| ed.bar.is_none());
+            && self
+                .state
+                .editor
+                .as_ref()
+                .is_some_and(|ed| ed.bar.is_none());
         if editor_text {
-            let ed = self.state.editor.as_mut().expect("the editor page shows a file");
+            let ed = self
+                .state
+                .editor
+                .as_mut()
+                .expect("the editor page shows a file");
             for ch in text.chars() {
                 ed.insert(ch);
             }
@@ -1532,15 +1758,15 @@ impl App {
                 return self.act(Action::SetHomeTitle, now);
             }
             Cap::Enter => match self.screen() {
-                Screen::Music
-                    if self.state.music_filter == MusicFilter::Online =>
-                {
+                Screen::Music if self.state.music_filter == MusicFilter::Online => {
                     self.state.music_online_status =
                         "正在搜索 GD音乐台（非官方免费源）…".to_string();
                     self.refresh();
-                    return vec![Effect::MusicSearch(
-                        self.state.music_query.to_string(),
-                    )];
+                    return vec![Effect::MusicSearch(self.state.music_query.to_string())];
+                }
+                Screen::Store => {
+                    self.state.store_search = false;
+                    self.refresh();
                 }
                 Screen::Search => {
                     if let Some(first) =
@@ -1561,8 +1787,18 @@ impl App {
                 // the user's words; an unchanged one leaves the page.
                 Screen::Rename => {
                     let name = self.state.new_name.to_string();
-                    let current = &self.state.file.as_ref().expect("the file page shows an entry").name;
-                    let taken = self.state.files.entries.as_ref().is_ok_and(|entries| entries.iter().any(|e| e.name == name));
+                    let current = &self
+                        .state
+                        .file
+                        .as_ref()
+                        .expect("the file page shows an entry")
+                        .name;
+                    let taken = self
+                        .state
+                        .files
+                        .entries
+                        .as_ref()
+                        .is_ok_and(|entries| entries.iter().any(|e| e.name == name));
                     match name.as_str() {
                         "" => self.say(l.pick(texts::toast::ENTER_NAME), now),
                         "." | ".." => self.say(l.pick(texts::toast::NAME_DOTS), now),
@@ -1581,14 +1817,21 @@ impl App {
                 // folder shown must not list already.
                 screen @ (Screen::NewFolder | Screen::NewFile) => {
                     let name = self.state.new_name.to_string();
-                    let taken = self.state.files.entries.as_ref().is_ok_and(|entries| entries.iter().any(|e| e.name == name));
+                    let taken = self
+                        .state
+                        .files
+                        .entries
+                        .as_ref()
+                        .is_ok_and(|entries| entries.iter().any(|e| e.name == name));
                     let into = self.state.files.path.clone();
                     match name.as_str() {
                         "" => self.say(l.pick(texts::toast::ENTER_NAME), now),
                         "." | ".." => self.say(l.pick(texts::toast::NAME_DOTS), now),
                         _ if name.contains('/') => self.say(l.pick(texts::toast::NAME_SLASH), now),
                         _ if taken => self.say_taken(now),
-                        _ if screen == Screen::NewFolder => return vec![Effect::MakeFolder { into, name }],
+                        _ if screen == Screen::NewFolder => {
+                            return vec![Effect::MakeFolder { into, name }];
+                        }
                         _ => return vec![Effect::MakeFile { into, name }],
                     }
                 }
@@ -1607,7 +1850,13 @@ impl App {
                         None => {
                             let password = Secret(self.state.password.take());
                             let mut fx = self.back(now);
-                            fx.push(self.join_wlan(network.ssid, network.name, network.security, password, false));
+                            fx.push(self.join_wlan(
+                                network.ssid,
+                                network.name,
+                                network.security,
+                                password,
+                                false,
+                            ));
                             return fx;
                         }
                     }
@@ -1646,7 +1895,13 @@ impl App {
                                 false => Secret::default(),
                             };
                             let mut fx = self.back(now);
-                            fx.push(self.join_wlan(name.clone().into_bytes(), name, security, password, false));
+                            fx.push(self.join_wlan(
+                                name.clone().into_bytes(),
+                                name,
+                                security,
+                                password,
+                                false,
+                            ));
                             return fx;
                         }
                     }
@@ -1739,7 +1994,14 @@ impl App {
                     })
                 };
                 let (name, note) = (s.backup_name.clone(), s.backup_note.clone());
-                let backup = Effect::Backup { parts: s.backup, place: s.backup_to, compress: s.compress, verify: s.verify, name, note };
+                let backup = Effect::Backup {
+                    parts: s.backup,
+                    place: s.backup_to,
+                    compress: s.compress,
+                    verify: s.verify,
+                    name,
+                    note,
+                };
                 match refused {
                     Some(why) => self.say(l.pick(why), now),
                     None => fx.push(backup),
@@ -1793,7 +2055,10 @@ impl App {
             },
             Confirm::FactoryReset => {
                 if let (Some(keep), false) = (self.state.reset_keep, self.reset_waits(now)) {
-                    fx.push(Effect::FactoryReset { keep, systems: self.state.keeps_systems() });
+                    fx.push(Effect::FactoryReset {
+                        keep,
+                        systems: self.state.keeps_systems(),
+                    });
                 }
             }
             // The Magisk module the module page shows is taken away, and
@@ -1878,8 +2143,15 @@ impl App {
                         return fx;
                     }
                     if let Some(FlashTarget { name, place, .. }) = choice.chosen().cloned() {
-                        fx.push(Effect::Flash { partition: name.clone(), place, pick: choice.pick });
-                        self.state.install = Install::Flashing { partition: name, stage: None };
+                        fx.push(Effect::Flash {
+                            partition: name.clone(),
+                            place,
+                            pick: choice.pick,
+                        });
+                        self.state.install = Install::Flashing {
+                            partition: name,
+                            stage: None,
+                        };
                     }
                     self.refresh();
                 }
@@ -2325,7 +2597,11 @@ mod tests {
         let mut app = App::new(Screen::Desktop, 1080, 2400, 3.0);
         let fx = tap(&mut app, &f, &i, Action::Browser);
         assert!(matches!(fx.as_slice(), [Effect::Browser]), "{fx:?}");
-        assert_eq!(app.screen(), Screen::Desktop, "nothing is opened on the way");
+        assert_eq!(
+            app.screen(),
+            Screen::Desktop,
+            "nothing is opened on the way"
+        );
     }
 
     #[test]
@@ -2338,13 +2614,20 @@ mod tests {
         let mut app = App::new(Screen::Desktop, 1080, 2400, 3.0);
         let fx = tap(&mut app, &f, &i, Action::Open(Screen::Weather));
         assert!(fx.is_empty(), "opening a page asks for nothing: {fx:?}");
-        assert_eq!(app.screen(), Screen::Weather, "the page the icon names is the one opened");
+        assert_eq!(
+            app.screen(),
+            Screen::Weather,
+            "the page the icon names is the one opened"
+        );
     }
 
     fn page_actions(app: &mut App, f: &Fonts, i: &DeviceInfo) -> Vec<Action> {
         // A page may carry hits that are not links to another page: only
         // the opens and the browser say what this list holds.
-        app.frame(f, i).hits.iter().map(|h| h.action)
+        app.frame(f, i)
+            .hits
+            .iter()
+            .map(|h| h.action)
             .filter(|a| matches!(a, Action::Open(_) | Action::Browser))
             .collect()
     }
@@ -2353,19 +2636,23 @@ mod tests {
     fn apps_lists_every_desktop_app_and_advanced_carries_only_its_tools() {
         let (f, i) = (fonts(), info());
         let mut app = App::new(Screen::Apps, W, H, PPD);
-        assert_eq!(page_actions(&mut app, &f, &i), [
-            Action::Open(Screen::Home),
-            Action::Open(Screen::Files),
-            Action::Open(Screen::Clock),
-            Action::Open(Screen::Calculator),
-            Action::Open(Screen::Music),
-            Action::Browser,
-            Action::Open(Screen::Tasks),
-            Action::Open(Screen::Weather),
-            Action::Open(Screen::Store),
-            Action::Open(Screen::MagiskModules),
-            Action::Open(Screen::VivoAutopatch),
-        ], "all eleven desktop apps are here, including the recovery and the files");
+        assert_eq!(
+            page_actions(&mut app, &f, &i),
+            [
+                Action::Open(Screen::Home),
+                Action::Open(Screen::Files),
+                Action::Open(Screen::Clock),
+                Action::Open(Screen::Calculator),
+                Action::Open(Screen::Music),
+                Action::Browser,
+                Action::Open(Screen::Tasks),
+                Action::Open(Screen::Weather),
+                Action::Open(Screen::Store),
+                Action::Open(Screen::MagiskModules),
+                Action::Open(Screen::VivoAutopatch),
+            ],
+            "all eleven desktop apps are here, including the recovery and the files"
+        );
 
         let mut advanced = App::new(Screen::Advanced, W, H, PPD);
         assert_eq!(
@@ -2464,18 +2751,61 @@ mod tests {
     fn an_entry_held_and_pulled_goes_where_it_is_let_go() {
         let (f, i) = (fonts(), info());
         let mut app = App::new(Screen::HomeArrange, W, H, PPD);
-        let (x, y) = spot(&mut app, &f, &i, Action::GrabHome { id: "install", group: 1, at: 0 });
-        assert_eq!(app.state.home_held, None, "nothing is in hand until one is held");
+        let (x, y) = spot(
+            &mut app,
+            &f,
+            &i,
+            Action::GrabHome {
+                id: "install",
+                group: 1,
+                at: 0,
+            },
+        );
+        assert_eq!(
+            app.state.home_held, None,
+            "nothing is in hand until one is held"
+        );
         app.touch(Touch::Down(0, x, y), &f, 0);
-        assert!(app.tick(LONG_PRESS_MS).contains(&Effect::Haptic), "held long enough, it is in hand");
-        assert_eq!(app.state.home_held.map(|held| held.to), Some((1, 0)), "the mark starts over the place it stands in");
-        let (_, to) = spot(&mut app, &f, &i, Action::GrabHome { id: "wipe", group: 2, at: 0 });
+        assert!(
+            app.tick(LONG_PRESS_MS).contains(&Effect::Haptic),
+            "held long enough, it is in hand"
+        );
+        assert_eq!(
+            app.state.home_held.map(|held| held.to),
+            Some((1, 0)),
+            "the mark starts over the place it stands in"
+        );
+        let (_, to) = spot(
+            &mut app,
+            &f,
+            &i,
+            Action::GrabHome {
+                id: "wipe",
+                group: 2,
+                at: 0,
+            },
+        );
         app.touch(Touch::Move(0, x, to), &f, LONG_PRESS_MS + 16);
-        assert_eq!(app.state.home_held.map(|held| held.to), Some((2, 0)), "the mark follows the finger onto the other card");
-        assert_eq!(app.state.home.group_of("install"), Some(1), "it stays where it was until let go");
+        assert_eq!(
+            app.state.home_held.map(|held| held.to),
+            Some((2, 0)),
+            "the mark follows the finger onto the other card"
+        );
+        assert_eq!(
+            app.state.home.group_of("install"),
+            Some(1),
+            "it stays where it was until let go"
+        );
         let fx = app.touch(Touch::Up(0), &f, LONG_PRESS_MS + 32);
-        assert!(fx.contains(&Effect::SaveHome), "put down, the arrangement is written");
-        assert_eq!(app.state.home.group_of("install"), Some(2), "and stands where it was let go");
+        assert!(
+            fx.contains(&Effect::SaveHome),
+            "put down, the arrangement is written"
+        );
+        assert_eq!(
+            app.state.home.group_of("install"),
+            Some(2),
+            "and stands where it was let go"
+        );
         assert_eq!(app.state.home_held, None, "let go, there is no mark");
     }
 
@@ -2491,7 +2821,10 @@ mod tests {
             .filter(|a| {
                 matches!(
                     a,
-                    Action::NewHomeGroup | Action::Open(Screen::HomeAdd) | Action::Open(Screen::HomeApps) | Action::AskResetHome
+                    Action::NewHomeGroup
+                        | Action::Open(Screen::HomeAdd)
+                        | Action::Open(Screen::HomeApps)
+                        | Action::AskResetHome
                 )
             })
             .collect();
@@ -2576,13 +2909,19 @@ mod tests {
     fn the_switch_that_names_the_desktop_is_written_where_it_stands() {
         let (f, i) = (fonts(), info());
         let mut app = App::new(Screen::HomeArrange, W, H, PPD);
-        assert!(app.state.home.title_on_desktop, "a phone named here is named on its desktop too");
+        assert!(
+            app.state.home.title_on_desktop,
+            "a phone named here is named on its desktop too"
+        );
         let fx = tap(&mut app, &f, &i, Action::Toggle(Switch::TitleOnDesktop));
         assert_eq!(fx, vec![Effect::SaveHome], "the choice is written at once");
         assert!(!app.state.home.title_on_desktop);
         let fx = tap(&mut app, &f, &i, Action::Toggle(Switch::TitleOnDesktop));
         assert_eq!(fx, vec![Effect::SaveHome]);
-        assert!(app.state.home.title_on_desktop, "and follows a second touch the same way");
+        assert!(
+            app.state.home.title_on_desktop,
+            "and follows a second touch the same way"
+        );
     }
 
     #[test]
@@ -2607,10 +2946,20 @@ mod tests {
         tap(&mut app, &f, &i, Action::AskHomeTitle);
         let sheet = app.sheet.as_ref().expect("a card asks for the title");
         let field = sheet.field.as_ref().expect("and takes the words in it");
-        assert_eq!(field.text, "", "empty where the page goes by the name the code gives it");
+        assert_eq!(
+            field.text, "",
+            "empty where the page goes by the name the code gives it"
+        );
         let fx = app.act(Action::SetHomeTitle, 1_000);
-        assert_eq!(fx, vec![Effect::SaveHome], "the page is kept as it now stands");
-        assert_eq!(app.state.home.title, "", "and an empty line is that name again");
+        assert_eq!(
+            fx,
+            vec![Effect::SaveHome],
+            "the page is kept as it now stands"
+        );
+        assert_eq!(
+            app.state.home.title, "",
+            "and an empty line is that name again"
+        );
     }
 
     #[test]
@@ -2624,7 +2973,10 @@ mod tests {
         let fx = app.act(Action::Type(Cap::Enter), 20);
         assert_eq!(fx, vec![Effect::SaveHome]);
         assert_eq!(app.state.home.title, "Toolbox");
-        assert!(app.sheet.as_ref().is_some_and(|s| s.closing.is_some()), "and the card is on its way out");
+        assert!(
+            app.sheet.as_ref().is_some_and(|s| s.closing.is_some()),
+            "and the card is on its way out"
+        );
     }
 
     #[test]
@@ -2633,12 +2985,19 @@ mod tests {
         let mut app = App::new(Screen::Settings, W, H, PPD);
         let frame = app.frame(&f, &i);
         assert!(
-            frame.hits.iter().any(|h| h.action == Action::AskRestoreSettings),
+            frame
+                .hits
+                .iter()
+                .any(|h| h.action == Action::AskRestoreSettings),
             "the foot of the settings page offers it, under the about rows"
         );
         tap(&mut app, &f, &i, Action::AskRestoreSettings);
         assert!(app.sheet.is_some(), "a card asks for a word over the page");
         let fx = app.act(Action::RestoreSettings, 1_000);
-        assert_eq!(fx, vec![Effect::RestoreSettings], "and the runtime puts them back");
+        assert_eq!(
+            fx,
+            vec![Effect::RestoreSettings],
+            "and the runtime puts them back"
+        );
     }
 }

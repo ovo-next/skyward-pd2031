@@ -157,7 +157,7 @@ impl super::App {
 mod tests {
     use super::*;
     use crate::app::testing::*;
-    use crate::app::{Action, App, Screen};
+    use crate::app::{Action, App, Screen, Slider};
 
     const W: u32 = 400;
     const H: u32 = 800;
@@ -242,5 +242,23 @@ mod tests {
             !acts.iter().any(|a| matches!(a, Action::MusicFilter(_))),
             "the playing face carries no shelves"
         );
+    }
+
+    /// media49: the playing face carries the media volume slider
+    /// (the level the settings keep and the player gains from),
+    /// and the list face does not.
+    #[test]
+    fn the_playing_face_carries_the_media_volume_slider() {
+        let (f, i) = (fonts(), info());
+        let mut app = App::new(Screen::Music, W, H, PPD);
+        let has_volume = |app: &mut App| {
+            app.frame(&f, &i)
+                .hits
+                .iter()
+                .any(|h| h.action == Action::Slider(Slider::MediaVolume))
+        };
+        assert!(!has_volume(&mut app), "the list face has no volume slider");
+        tap_at(&mut app, &f, &i, Action::MusicFace(MusicFace::Play), 1_000);
+        assert!(has_volume(&mut app), "the playing face has the volume slider");
     }
 }

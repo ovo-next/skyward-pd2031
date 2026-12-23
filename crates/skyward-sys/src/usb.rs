@@ -70,7 +70,9 @@ pub fn set(config: &str, timeout: Duration) -> Result<()> {
 /// last line writes whatever is asked for then as the port's state, before
 /// the port is set up.
 pub fn switch(config: &str, timeout: Duration) -> Result<()> {
-    let holds_nothing = [prop("sys.usb.config"), prop("sys.usb.state")].iter().all(|held| held.as_deref() == Some("none"));
+    let holds_nothing = [prop("sys.usb.config"), prop("sys.usb.state")]
+        .iter()
+        .all(|held| held.as_deref() == Some("none"));
     let switched = (|| {
         if !holds_nothing {
             set("none", timeout)?;
@@ -199,7 +201,10 @@ fn log_fastbootd_lines() {
             let mut told = 0;
             for line in text.lines().rev() {
                 let lower = line.to_ascii_lowercase();
-                if lower.contains("fastboot") || lower.contains("linker") || lower.contains("cannot locate") {
+                if lower.contains("fastboot")
+                    || lower.contains("linker")
+                    || lower.contains("cannot locate")
+                {
                     let _ = kmsg(&format!("usb: logd: {}", line.trim()));
                     told += 1;
                     if told >= 8 {
@@ -236,8 +241,8 @@ fn bind_fastboot_gadget() -> Result<()> {
         format!("{gadget}/functions/ffs.fastboot"),
         format!("{gadget}/configs/b.1/f1"),
     )?;
-    let controller = prop("sys.usb.controller")
-        .ok_or_else(|| anyhow::anyhow!("no sys.usb.controller"))?;
+    let controller =
+        prop("sys.usb.controller").ok_or_else(|| anyhow::anyhow!("no sys.usb.controller"))?;
     std::fs::write(format!("{gadget}/UDC"), &controller)?;
     set_prop("sys.usb.state", "fastboot")?;
     Ok(())
@@ -292,8 +297,18 @@ pub fn snapshot() -> String {
 /// Best effort and told in the log either way: a controller with no such
 /// knob, or a refusal, must not take the port down with it.
 fn keep_controller_awake() {
+    // The outcome is the same on every switch (on PD2031 the
+    // autosuspend_delay_ms write always answers EIO): tell it
+    // once, not on every USB switch.
+    static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let first = !TOLD.swap(true, std::sync::atomic::Ordering::Relaxed);
+    let tell = |msg: String| {
+        if first {
+            let _ = kmsg(&msg);
+        }
+    };
     let Some(controller) = prop("sys.usb.controller") else {
-        let _ = kmsg("usb: no controller named, cannot keep it awake");
+        tell("usb: no controller named, cannot keep it awake".to_string());
         return;
     };
     for path in [
@@ -302,7 +317,7 @@ fn keep_controller_awake() {
     ] {
         match std::fs::write(&path, "on") {
             Ok(()) => {
-                let _ = kmsg(&format!("usb: {path} = on, controller kept awake"));
+                tell(format!("usb: {path} = on, controller kept awake"));
                 // Belt beside braces: no autosuspend timer either, in
                 // case a later power/control write re-arms it. Best
                 // effort, told either way, never fails the switch.
@@ -310,17 +325,17 @@ fn keep_controller_awake() {
                     let delay = format!("{dir}power/autosuspend_delay_ms");
                     match std::fs::write(&delay, "-1") {
                         Ok(()) => {
-                            let _ = kmsg(&format!("usb: {delay} = -1, no autosuspend"));
+                            tell(format!("usb: {delay} = -1, no autosuspend"));
                         }
                         Err(e) => {
-                            let _ = kmsg(&format!("usb: {delay} not written: {e}"));
+                            tell(format!("usb: {delay} not written: {e}"));
                         }
                     }
                 }
                 return;
             }
             Err(e) => {
-                let _ = kmsg(&format!("usb: {path} not written: {e}"));
+                tell(format!("usb: {path} not written: {e}"));
             }
         }
     }
@@ -388,8 +403,16 @@ mod tests {
     fn a_port_at_rest_offers_what_each_switch_says_whatever_the_other_does() {
         assert_eq!(rest(true, false), "adb");
         assert_eq!(rest(true, true), "mtp,adb");
-        assert_eq!(rest(false, true), "mtp", "file transfer goes on with adb off");
-        assert_eq!(rest(false, false), "none", "and with both off the port offers nothing");
+        assert_eq!(
+            rest(false, true),
+            "mtp",
+            "file transfer goes on with adb off"
+        );
+        assert_eq!(
+            rest(false, false),
+            "none",
+            "and with both off the port offers nothing"
+        );
     }
 
     #[test]
@@ -411,6 +434,11 @@ mod tests {
     #[test]
     fn a_configuration_tells_whether_it_offers_mtp() {
         assert!(offers_mtp("mtp,adb") && offers_mtp("mtp"));
-        assert!(!offers_mtp("adb") && !offers_mtp("none") && !offers_mtp("sideload") && !offers_mtp("fastboot"));
+        assert!(
+            !offers_mtp("adb")
+                && !offers_mtp("none")
+                && !offers_mtp("sideload")
+                && !offers_mtp("fastboot")
+        );
     }
 }

@@ -3,13 +3,14 @@ pub mod dns;
 pub mod download;
 pub mod github;
 pub mod http;
-pub mod music;
 #[cfg(target_os = "android")]
 pub mod iface;
+pub mod music;
 pub mod reach;
 pub mod release;
 pub mod saved;
 pub mod sntp;
+pub mod store;
 pub mod supplicant;
 pub mod wlan;
 

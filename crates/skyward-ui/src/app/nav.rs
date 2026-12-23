@@ -596,6 +596,13 @@ impl App {
         match s {
             Screen::Mount => vec![Effect::ReadMounts],
             Screen::Music => vec![Effect::MusicScan],
+            // The store asks ovo1179 for its catalogue as it
+            // opens, once; the retry button asks again.
+            Screen::Store if self.state.store_apps.is_empty() && !self.state.store_busy => {
+                self.state.store_busy = true;
+                self.state.store_status = "正在连接 ovo1179 商店…".to_string();
+                vec![Effect::StoreLoad]
+            }
             Screen::MagiskModules => vec![Effect::ReadMagiskModules],
             Screen::Filesystems => vec![Effect::ReadFilesystems],
             Screen::Slot | Screen::Reboot => vec![Effect::ReadSlots],
