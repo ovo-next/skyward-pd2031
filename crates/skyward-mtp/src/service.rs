@@ -17,7 +17,7 @@ use std::io;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -31,6 +31,15 @@ const GIVE_BACK: Duration = Duration::from_secs(10);
 /// How long init may take to hand the port to what it offers without file
 /// transfer.
 const PORT_SWITCH: Duration = Duration::from_secs(5);
+
+/// How long stopping waits for the thread before leaving it detached.
+/// The thread can be stuck in the kernel giving up a USB request whose
+/// completion never comes (the gadget going away under it is exactly
+/// when that happens); whoever asked for the stop — the pages, through
+/// their switch — must not freeze with it. A detached thread keeps the
+/// function's endpoints until the kernel lets it go, and the stop says
+/// so instead of pretending file transfer is cleanly off.
+const STOP_WAIT: Duration = Duration::from_secs(3);
 
 /// The transaction an event that no command asked for carries, as the
 /// standard names it and the stock system sends it. An event carrying
@@ -77,7 +86,10 @@ pub struct Service {
     /// What the phone asks of the thread, each of which wakes it.
     messages: Teller<Message>,
     stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<Result<()>>>,
+    thread: Option<JoinHandle<()>>,
+    /// How serving ended, told by the thread itself, so stopping can
+    /// wait a bounded time instead of joining without limit.
+    done: Option<Receiver<Result<(), String>>>,
 }
 
 impl Service {
@@ -94,6 +106,7 @@ impl Service {
             stop: stop.clone(),
         };
         skyward_sys::set_prop(READY, "1")?;
+        let (done_tell, done) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("mtp".into())
             .spawn(move || {
@@ -112,13 +125,14 @@ impl Service {
                     }
                 }
                 drop(port);
-                served
+                let _ = done_tell.send(served.map_err(|e| format!("{e:#}")));
             })
             .context("start the MTP thread")?;
         Ok(Service {
             messages,
             stop,
             thread: Some(thread),
+            done: Some(done),
         })
     }
 
@@ -160,12 +174,49 @@ impl Service {
         let Some(thread) = self.thread.take() else {
             return Ok(());
         };
+        let done = self.done.take().expect("the thread tells how it ended");
         self.stop.store(true, Ordering::Relaxed);
-        // A thread that has ended already says why when joined.
+        // A thread that has ended already has said why.
         let _ = self.send(Message::Stop);
-        let served = thread.join().expect("the MTP thread does not panic");
+        let served = match bounded(&done, STOP_WAIT) {
+            Some(served) => {
+                // It told how it ended, so joining cannot wait on the
+                // kernel; a panic after telling is still only its own.
+                let _ = thread.join();
+                served.map_err(|why| anyhow!(why))
+            }
+            None if thread.is_finished() => match thread.join() {
+                Ok(()) => Err(anyhow!("the file transfer thread ended without saying why")),
+                Err(_) => Err(anyhow!("the file transfer thread panicked")),
+            },
+            None => {
+                // Never join without limit: a thread stuck giving up a
+                // USB request would freeze whoever turned the switch.
+                // Leave it detached, say so, and take the function out
+                // of what init may bind.
+                let _ = kmsg(&format!(
+                    "mtp: the thread did not stop within {}s and is left detached; \
+                     it keeps the function's endpoints until the kernel lets it go",
+                    STOP_WAIT.as_secs()
+                ));
+                drop(thread);
+                Err(anyhow!(
+                    "the file transfer thread did not stop within {}s and was left detached",
+                    STOP_WAIT.as_secs()
+                ))
+            }
+        };
         skyward_sys::set_prop(READY, "0")?;
         served
+    }
+}
+
+/// What `done` tells within `wait`, or nothing: stopping never waits
+/// longer than that on a thread the kernel may be holding.
+fn bounded<T>(done: &Receiver<T>, wait: Duration) -> Option<T> {
+    match done.recv_timeout(wait) {
+        Ok(told) => Some(told),
+        Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => None,
     }
 }
 
@@ -196,12 +247,25 @@ fn serve(port: &mut Port, mut r: Responder, mut mail: Mailbox) -> Result<()> {
             continue;
         }
         kmsg("mtp: the computer configured the function")?;
+        let began = std::time::Instant::now();
         let ended = session(port, &mut r, &mut mail);
+        if matches!(ended, Ok(Ended::Disconnected)) {
+            port.mark_gone();
+        }
         r.disconnected();
         port.disconnected().context("give up what was under way")?;
         match ended? {
             Ended::Stop => return Ok(()),
-            Ended::Disconnected => kmsg("mtp: the computer let the function go")?,
+            Ended::Disconnected => {
+                kmsg("mtp: the computer let the function go")?;
+                // A function that is configured and let go again at
+                // once, over and over, must not spin this thread or
+                // fill the log with the pair of lines: wait before
+                // waiting for the computer again.
+                if began.elapsed() < Duration::from_secs(1) {
+                    thread::sleep(Duration::from_millis(500));
+                }
+            }
         }
     }
 }
@@ -237,6 +301,7 @@ fn attend(port: &mut Port, r: &mut Responder, mail: &mut Mailbox) -> Result<bool
 /// computer has read are told as they come.
 fn session(port: &mut Port, r: &mut Responder, mail: &mut Mailbox) -> Result<Ended> {
     let mut transaction = 0;
+    let mut broken_reads = 0u32;
     loop {
         let bytes = match port.command(r.fd()) {
             Ok(Next::Command(bytes)) => bytes,
@@ -256,7 +321,30 @@ fn session(port: &mut Port, r: &mut Responder, mail: &mut Mailbox) -> Result<End
             Err(Halt::Disconnected) => return Ok(Ended::Disconnected),
             // A read the bus broke off is started again.
             Err(Halt::Aborted(e)) => {
-                kmsg(&format!("mtp: reading a command broke off: {e}"))?;
+                // The phone may have asked for the thread to stop
+                // while the read was breaking off; that ask is only
+                // heard where the wake pipe is waited on, and a read
+                // that fails at once never waits there.
+                mail.collect();
+                if attend(port, r, mail)? {
+                    return Ok(Ended::Stop);
+                }
+                broken_reads += 1;
+                if broken_reads == 1 {
+                    kmsg(&format!("mtp: reading a command broke off: {e}"))?;
+                }
+                if broken_reads >= 20 {
+                    // Twenty in a row is not a bus hiccup: the
+                    // function is gone from under the thread. End
+                    // the session instead of spinning on it — the
+                    // loop this replaces logged ENODEV ~55k times a
+                    // second (PD2031, 2026-12-23).
+                    kmsg("mtp: command reads keep breaking off; the session ends")?;
+                    return Ok(Ended::Disconnected);
+                }
+                if broken_reads > 5 {
+                    thread::sleep(Duration::from_millis(250));
+                }
                 continue;
             }
             Err(Halt::Failed(e)) => return Err(e).context("read a command"),
@@ -264,6 +352,7 @@ fn session(port: &mut Port, r: &mut Responder, mail: &mut Mailbox) -> Result<End
                 unreachable!("waiting for a command is no transaction to end: {halt:?}")
             }
         };
+        broken_reads = 0;
         let Some(cmd) = Command::read(&bytes) else {
             kmsg(&format!(
                 "mtp: {} bytes came that are no command",
@@ -278,6 +367,9 @@ fn session(port: &mut Port, r: &mut Responder, mail: &mut Mailbox) -> Result<End
                 kmsg(&format!("mtp: the computer cancelled {:#06x}", cmd.code))?
             }
             Err(Halt::Stopped) => kmsg(&format!("mtp: {:#06x} stopped for the storage", cmd.code))?,
+            Err(Halt::Aborted(e)) if e.raw_os_error() == Some(libc::ENODEV) => {
+                return Ok(Ended::Disconnected);
+            }
             Err(Halt::Aborted(e)) => kmsg(&format!("mtp: {:#06x} given up: {e}", cmd.code))?,
             Err(Halt::Disconnected) => return Ok(Ended::Disconnected),
             Err(Halt::Failed(e)) => {
@@ -393,5 +485,20 @@ mod tests {
         );
         assert_eq!(bytes.len(), 16);
         assert_eq!(&bytes[8..12], &[0xFF, 0xFF, 0xFF, 0xFF]);
+    }
+
+    #[test]
+    fn stopping_waits_only_as_long_as_it_is_given() {
+        let (tell, done) = mpsc::channel::<u8>();
+        // Nothing told: the wait ends at its bound, not with the thread.
+        let started = std::time::Instant::now();
+        assert_eq!(bounded(&done, Duration::from_millis(50)), None);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // Told in time: the telling comes back.
+        tell.send(7).unwrap();
+        assert_eq!(bounded(&done, Duration::from_secs(2)), Some(7));
+        // The teller gone without telling is not a wait either.
+        drop(tell);
+        assert_eq!(bounded(&done, Duration::from_secs(2)), None);
     }
 }

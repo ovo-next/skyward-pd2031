@@ -55,7 +55,9 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How long init may take to hand the USB port to another function: the
@@ -345,6 +347,25 @@ impl Transfer {
         let stopped = self.service.stop();
         switched.and(stopped)
     }
+}
+
+/// What work on the USB port, done away from the pages, tells when it
+/// ends. Turning file transfer or adb on or off waits on init handing
+/// the port over and on the MTP thread stopping, either of which can
+/// take seconds — or, for a thread the kernel holds, not end at all.
+/// None of that may freeze the pages (PD2031, 2026-12-23: turning file
+/// transfer off stuck), so the switch only asks, and the answer is
+/// taken in when it comes.
+enum PortDone {
+    /// File transfer started, or why not; and why the port did not take
+    /// it, where it started but the port would not go over.
+    Started(Result<Transfer, String>, Option<String>),
+    /// File transfer stopped; why not cleanly, where it did not, and
+    /// whether the switch asked for the stop — only then is an unclean
+    /// stop told as file transfer left on.
+    Stopped(Option<String>, bool),
+    /// The port went to rest; why not, where it did not.
+    Rested(Option<String>),
 }
 
 /// Take internal storage back from file transfer, if it is on, before work
@@ -2007,6 +2028,12 @@ struct Pages<'a> {
     /// next is due while its switch is on and no service runs.
     transfer_restarts: u8,
     transfer_retry_at: Option<Instant>,
+    /// Work on the USB port under way away from the pages, and whether
+    /// the port is owed another go to rest once it ends because a
+    /// switch was turned meanwhile. One piece of port work at a time:
+    /// two handing the port over at once would fight over it.
+    transfer_work: Option<Receiver<PortDone>>,
+    port_dirty: bool,
     /// A sideload has the port, which goes back to rest once it ends.
     sideloading: bool,
     misc: PathBuf,
@@ -2500,6 +2527,8 @@ impl<'a> Pages<'a> {
             transfer,
             transfer_restarts,
             transfer_retry_at,
+            transfer_work: None,
+            port_dirty: false,
             sideloading: false,
             misc: bcb::misc(),
             kept: request.work.lasts(),
@@ -4647,6 +4676,7 @@ impl Pages<'_> {
     /// not follow, or whose service ended, is started again with its
     /// switch left on; only restarts that keep failing turn it off.
     fn offer_storage(&mut self, now: u64) -> Result<()> {
+        self.port_told(now)?;
         if self
             .transfer
             .as_ref()
@@ -4658,6 +4688,7 @@ impl Pages<'_> {
         // sideload or an install has takes file transfer when it comes
         // back to rest.
         if self.transfer.is_none()
+            && self.transfer_work.is_none()
             && self.app.state.file_transfer
             && !self.fastboot
             && !self.sideloading
@@ -4668,22 +4699,7 @@ impl Pages<'_> {
                 .is_some_and(|at| Instant::now() >= at)
         {
             self.transfer_retry_at = None;
-            match Transfer::start(self.cfg, &self.info, self.app.state.zone()) {
-                Ok(t) => {
-                    self.transfer = Some(t);
-                    skyward_sys::kmsg("file transfer has started again")?;
-                    if let Err(e) = skyward_sys::usb::come_to_rest(USB_TIMEOUT) {
-                        skyward_sys::kmsg(&format!(
-                            "the port did not take file transfer: {e:#}"
-                        ))?;
-                        self.app.report(&format!("{e:#}"), now);
-                    }
-                }
-                Err(e) => {
-                    skyward_sys::kmsg(&format!("file transfer did not start again: {e:#}"))?;
-                    self.transfer_failed(now, &e)?;
-                }
-            }
+            self.start_transfer(now, true);
         }
         let kept = match &mut self.transfer {
             Some(t) if !t.service.running() => Err(anyhow!("the file transfer service ended")),
@@ -4702,18 +4718,16 @@ impl Pages<'_> {
             None => Ok(()),
         };
         if let Err(e) = kept {
-            // An ended service's own error says more than its ending does.
-            let why = match self
+            // Stopping goes away from the pages too; why it did not
+            // stop cleanly is told when that work ends, and the restart
+            // owed is only started once it has.
+            let t = self
                 .transfer
                 .take()
-                .expect("only file transfer that runs fails")
-                .stop(!self.fastboot && !self.sideloading)
-            {
-                Err(cause) => cause,
-                Ok(()) => e,
-            };
-            skyward_sys::kmsg(&format!("file transfer stops: {why:#}"))?;
-            self.transfer_failed(now, &why)?;
+                .expect("only file transfer that runs fails");
+            skyward_sys::kmsg(&format!("file transfer stops: {e:#}"))?;
+            self.stop_transfer_asked(now, t, !self.fastboot && !self.sideloading, false);
+            self.transfer_failed(now, &e)?;
         }
         Ok(())
     }
@@ -6415,67 +6429,223 @@ impl Pages<'_> {
         self.resume_wlan()
     }
 
-    /// Turn file transfer on or off. A port that something else has takes
-    /// file transfer on, or leaves it, when it comes back to rest.
-    fn file_transfer(&mut self, on: bool, now: u64) -> Result<()> {
-        let rests = !self.fastboot && !self.sideloading;
-        match (on, self.transfer.take()) {
-            (true, None) => match Transfer::start(self.cfg, &self.info, self.app.state.zone()) {
+    /// Do work on the USB port away from the pages, one piece at a
+    /// time. Work asked for while another piece runs is not queued as
+    /// itself: the port is owed a go to rest when that piece ends, and
+    /// the switches' own state — kept in the resting word and the
+    /// pages — says what that rest must offer. Whether the work was
+    /// started.
+    fn port_job(&mut self, now: u64, work: impl FnOnce(Sender<PortDone>) + Send + 'static) -> bool {
+        if self.transfer_work.is_some() {
+            self.port_dirty = true;
+            return false;
+        }
+        let (tell, told) = std::sync::mpsc::channel();
+        match thread::Builder::new()
+            .name("usb-port".into())
+            .spawn(move || work(tell))
+        {
+            Ok(_) => {
+                self.transfer_work = Some(told);
+                true
+            }
+            Err(e) => {
+                let _ = skyward_sys::kmsg(&format!("the USB port thread did not start: {e}"));
+                self.app.report(&format!("{e}"), now);
+                false
+            }
+        }
+    }
+
+    /// Start file transfer away from the pages; where the port rests it
+    /// is handed over there too. The answer is taken in by
+    /// [`Self::port_told`].
+    fn start_transfer(&mut self, now: u64, rests: bool) {
+        let cfg = self.cfg.clone();
+        let info = self.info.clone();
+        let zone = self.app.state.zone().clone();
+        let started = self.port_job(now, move |tell| {
+            let started = Transfer::start(&cfg, &info, &zone);
+            let (started, port) = match started {
                 Ok(t) => {
+                    let port = if rests {
+                        skyward_sys::usb::come_to_rest(USB_TIMEOUT)
+                            .err()
+                            .map(|e| format!("{e:#}"))
+                    } else {
+                        None
+                    };
+                    (Ok(t), port)
+                }
+                Err(e) => (Err(format!("{e:#}")), None),
+            };
+            let _ = tell.send(PortDone::Started(started, port));
+        });
+        if !started && self.transfer_work.is_none() {
+            // The thread itself would not start; tried again shortly.
+            self.transfer_retry_at = Some(Instant::now() + TRANSFER_RETRY);
+        }
+    }
+
+    /// Stop file transfer away from the pages. `asked` is whether the
+    /// switch asked, which is how an unclean stop is told.
+    fn stop_transfer(&mut self, now: u64, t: Transfer, rests: bool) {
+        self.stop_transfer_asked(now, t, rests, true);
+    }
+
+    fn stop_transfer_asked(&mut self, now: u64, t: Transfer, rests: bool, asked: bool) {
+        if self.transfer_work.is_some() {
+            // Another piece of port work runs and this stop is not
+            // queued as itself: the service is dropped away from the
+            // pages instead, which stops it within the same bound.
+            // The port is owed a rest when the running work ends.
+            self.port_dirty = true;
+            let _ = skyward_sys::kmsg(
+                "file transfer stops beside other port work; the port rests after it",
+            );
+            skyward_sys::usb::set_mtp(false);
+            thread::spawn(move || drop(t));
+            return;
+        }
+        self.port_job(now, move |tell| {
+            let why = t.stop(rests).err().map(|e| format!("{e:#}"));
+            let _ = tell.send(PortDone::Stopped(why, asked));
+        });
+    }
+
+    /// Hand the port to what it offers at rest, away from the pages.
+    fn rest_port(&mut self, now: u64) {
+        self.port_job(now, move |tell| {
+            let why = skyward_sys::usb::come_to_rest(USB_TIMEOUT)
+                .err()
+                .map(|e| format!("{e:#}"));
+            let _ = tell.send(PortDone::Rested(why));
+        });
+    }
+
+    /// Take in what work on the USB port told, once it ends. The
+    /// switch may have been turned again meanwhile; what it says now
+    /// is what stands.
+    fn port_told(&mut self, now: u64) -> Result<()> {
+        let Some(work) = &self.transfer_work else {
+            return Ok(());
+        };
+        let done = match work.try_recv() {
+            Ok(done) => done,
+            Err(TryRecvError::Empty) => return Ok(()),
+            Err(TryRecvError::Disconnected) => {
+                self.transfer_work = None;
+                let _ = skyward_sys::kmsg("the USB port work ended without saying how");
+                return Ok(());
+            }
+        };
+        self.transfer_work = None;
+        match done {
+            PortDone::Started(Ok(t), port) => {
+                if self.app.state.file_transfer {
                     self.transfer = Some(t);
-                    if rests && let Err(e) = skyward_sys::usb::come_to_rest(USB_TIMEOUT) {
-                        skyward_sys::kmsg(&format!("the port did not take file transfer: {e:#}"))?;
-                        self.app.report(&format!("{e:#}"), now);
+                    if let Some(why) = port {
+                        skyward_sys::kmsg(&format!("the port did not take file transfer: {why}"))?;
+                        self.app.report(&why, now);
+                    }
+                } else {
+                    // Turned off while it started: stop what came up.
+                    let rests = !self.fastboot && !self.sideloading;
+                    self.stop_transfer(now, t, rests);
+                    return Ok(());
+                }
+            }
+            PortDone::Started(Err(why), _) => {
+                skyward_sys::kmsg(&format!(
+                    "file transfer did not start: {why}; its switch stays on and it is tried again"
+                ))?;
+                if self.app.state.file_transfer {
+                    self.app.report(
+                        &skyward_ui::fmt::transfer_failed(self.app.state.lang, &why),
+                        now,
+                    );
+                    self.transfer_failed(now, &anyhow!(why))?;
+                }
+            }
+            PortDone::Stopped(why, asked) => {
+                if let Some(why) = why {
+                    skyward_sys::kmsg(&format!("file transfer did not stop cleanly: {why}"))?;
+                    if asked {
+                        self.app.report(
+                            &skyward_ui::fmt::transfer_left_on(self.app.state.lang, &why),
+                            now,
+                        );
                     }
                 }
-                Err(e) => {
-                    skyward_sys::kmsg(&format!(
-                        "file transfer did not start: {e:#}; its switch stays on and it is tried again"
-                    ))?;
-                    self.app.report(
-                        &skyward_ui::fmt::transfer_failed(self.app.state.lang, &format!("{e:#}")),
-                        now,
-                    );
-                    self.transfer_failed(now, &e)?;
-                }
-            },
-            (false, Some(t)) => {
-                self.transfer_restarts = 0;
-                self.transfer_retry_at = None;
-                if let Err(e) = t.stop(rests) {
-                    skyward_sys::kmsg(&format!("file transfer did not stop cleanly: {e:#}"))?;
-                    self.app.report(
-                        &skyward_ui::fmt::transfer_left_on(self.app.state.lang, &format!("{e:#}")),
-                        now,
-                    );
+                if self.app.state.file_transfer && self.transfer.is_none() {
+                    // Turned back on while it stopped, or a restart is
+                    // owed: start again once the retry comes due.
+                    if self.transfer_retry_at.is_none() {
+                        self.transfer_retry_at = Some(Instant::now());
+                    }
                 }
             }
-            // Turned off while a restart was owed: no service runs, and
-            // none is started again.
-            (false, None) => {
-                self.transfer_restarts = 0;
-                self.transfer_retry_at = None;
-                skyward_sys::usb::set_mtp(false);
-                if rests && let Err(e) = skyward_sys::usb::come_to_rest(USB_TIMEOUT) {
-                    skyward_sys::kmsg(&format!(
-                        "the port did not leave file transfer: {e:#}"
-                    ))?;
-                    self.app.report(&format!("{e:#}"), now);
+            PortDone::Rested(why) => {
+                if let Some(why) = why {
+                    skyward_sys::kmsg(&format!("the port did not go to rest: {why}"))?;
+                    self.app.report(&why, now);
                 }
             }
-            (on, t) => unreachable!(
-                "the switch turned file transfer {on} while it was {}",
-                t.is_some()
-            ),
+        }
+        if self.port_dirty {
+            self.port_dirty = false;
+            if !self.fastboot && !self.sideloading && self.transfer_work.is_none() {
+                self.rest_port(now);
+            }
         }
         Ok(())
     }
 
-    /// Turn adb on or off. A port at rest goes over at once, through
-    /// "none", which ends adbd and every program a computer started through
-    /// it; file transfer comes back by itself where it is on. A port that
-    /// something else has takes adb on, or leaves it, when it comes back
-    /// to rest.
+    /// Turn file transfer on or off. The switch answers at once; the
+    /// port work goes on away from the pages. A port that something
+    /// else has takes file transfer on, or leaves it, when it comes
+    /// back to rest.
+    fn file_transfer(&mut self, on: bool, now: u64) -> Result<()> {
+        let rests = !self.fastboot && !self.sideloading;
+        match (on, self.transfer.take()) {
+            (true, None) => {
+                if self.transfer_work.is_some() {
+                    // Port work runs — a stop, most likely. Start once
+                    // it ends: the retry comes due at once and the
+                    // restart path waits for the work to finish.
+                    self.port_dirty = true;
+                    self.transfer_retry_at = Some(Instant::now());
+                } else {
+                    self.start_transfer(now, rests);
+                }
+            }
+            (true, Some(t)) => self.transfer = Some(t),
+            (false, Some(t)) => {
+                self.transfer_restarts = 0;
+                self.transfer_retry_at = None;
+                self.stop_transfer(now, t, rests);
+            }
+            // Turned off while a restart was owed, or while it was
+            // still starting: no service is kept, and none is started
+            // again. One still starting is stopped when it comes up.
+            (false, None) => {
+                self.transfer_restarts = 0;
+                self.transfer_retry_at = None;
+                skyward_sys::usb::set_mtp(false);
+                if rests {
+                    self.rest_port(now);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Turn adb on or off. A port at rest goes over through "none",
+    /// which ends adbd and every program a computer started through
+    /// it; file transfer comes back by itself where it is on. The
+    /// handing over goes on away from the pages, as file transfer's
+    /// does. A port that something else has takes adb on, or leaves
+    /// it, when it comes back to rest.
     fn adb(&mut self, on: bool, now: u64) -> Result<()> {
         skyward_sys::usb::set_adb(on);
         skyward_sys::kmsg(if on {
@@ -6483,15 +6653,8 @@ impl Pages<'_> {
         } else {
             "adb is turned off"
         })?;
-        if !self.fastboot
-            && !self.sideloading
-            && let Err(e) = skyward_sys::usb::come_to_rest(USB_TIMEOUT)
-        {
-            skyward_sys::kmsg(&format!(
-                "the port did not go over to adb turned {}: {e:#}",
-                if on { "on" } else { "off" }
-            ))?;
-            self.app.report(&format!("{e:#}"), now);
+        if !self.fastboot && !self.sideloading {
+            self.rest_port(now);
         }
         Ok(())
     }

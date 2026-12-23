@@ -13,6 +13,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::mem::size_of;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::time::{Duration, Instant};
 use zerocopy::little_endian::{U16, U32};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
@@ -458,6 +459,15 @@ impl Drop for Aio {
     }
 }
 
+/// Whether an endpoint error says the function is gone: the gadget
+/// was unbound under it (file transfer turned off, the port handed to
+/// "none"), so retrying at once only spins — on PD2031 the command
+/// read came back ENODEV every ~18 microseconds and filled a 1.38 GB
+/// log (2026-12-23). Gone is a disconnect, not a broken-off read.
+fn gone(errno: i32) -> bool {
+    matches!(errno, libc::EAGAIN | libc::ESHUTDOWN | libc::ENODEV)
+}
+
 /// Why a transfer did not end as asked.
 #[derive(Debug)]
 pub enum Halt {
@@ -583,6 +593,13 @@ impl Port {
 
     pub fn enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// The function is gone from under the thread, whatever the
+    /// control endpoint last said: wait for it to be configured
+    /// again instead of answering a computer that is not there.
+    pub fn mark_gone(&mut self) {
+        self.enabled = false;
     }
 
     /// Wait until the computer configures the function, or the phone has
@@ -730,7 +747,7 @@ impl Port {
         };
         match unsafe { self.aio.submit(fd, buf, len, write) } {
             Ok(key) => Ok(key),
-            Err(e) if matches!(e.raw_os_error(), Some(libc::EAGAIN | libc::ESHUTDOWN)) => {
+            Err(e) if e.raw_os_error().is_some_and(gone) => {
                 self.unconfigured();
                 Err(Halt::Disconnected)
             }
@@ -743,7 +760,7 @@ impl Port {
     fn moved(&mut self, res: i64) -> Result<usize, Halt> {
         match res {
             r if r >= 0 => Ok(r as usize),
-            r if r == -i64::from(libc::ESHUTDOWN) || r == -i64::from(libc::EAGAIN) => {
+            r if gone(-r as i32) => {
                 self.unconfigured();
                 Err(Halt::Disconnected)
             }
@@ -826,22 +843,55 @@ impl Port {
     /// moves can go. With `stall` the bulk endpoints halt after it, as
     /// cancelling a transaction asks, and the device status says so.
     fn abort(&mut self, key: u64, stall: bool) -> io::Result<()> {
+        // The request's buffer may not go until the kernel ends the
+        // request, so this wait itself has no bound; what bounds the
+        // phone is that stopping detaches from this thread instead of
+        // joining it (service::STOP_WAIT). While waiting: ask again,
+        // answer the control endpoint — the function going away is
+        // told there, and leaving it unread can hold the very teardown
+        // that ends the request — and say in the log that it is held,
+        // so a stuck stop names where it stuck.
+        let started = Instant::now();
+        let mut told_at = Duration::from_secs(2);
         self.aio.cancel(key);
         while self.aio.flying.contains_key(&key) {
-            let mut fds = [libc::pollfd {
-                fd: self.aio.done.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            }];
-            if unsafe { libc::poll(fds.as_mut_ptr(), 1, -1) } < 0 {
+            let mut fds = [
+                libc::pollfd {
+                    fd: self.aio.done.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: self.ep0.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            if unsafe { libc::poll(fds.as_mut_ptr(), 2, 250) } < 0 {
                 let e = io::Error::last_os_error();
                 if e.kind() != ErrorKind::Interrupted {
                     return Err(e);
                 }
             }
+            if fds[1].revents != 0 {
+                match self.control() {
+                    Ok(_) => {}
+                    Err(e) => note(&format!("control endpoint while giving up a request: {e}")),
+                }
+            }
             for (k, _) in self.aio.ended()? {
                 if self.event.as_ref().is_some_and(|(e, _)| *e == k) {
                     self.event = None;
+                }
+            }
+            if self.aio.flying.contains_key(&key) {
+                self.aio.cancel(key);
+                if started.elapsed() >= told_at {
+                    note(&format!(
+                        "still waiting {}s for a cancelled USB request to end",
+                        started.elapsed().as_secs()
+                    ));
+                    told_at += Duration::from_secs(5);
                 }
             }
         }
@@ -1180,7 +1230,7 @@ impl Port {
                 self.event = Some((key, boxed));
                 Ok(())
             }
-            Err(e) if matches!(e.raw_os_error(), Some(libc::EAGAIN | libc::ESHUTDOWN)) => {
+            Err(e) if e.raw_os_error().is_some_and(gone) => {
                 self.events.clear();
                 Ok(())
             }
@@ -1200,5 +1250,22 @@ impl Port {
         self.stop_reading()?;
         self.cancelled = false;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unbound_function_is_gone_not_broken_off() {
+        // ENODEV is what the command read returns once the gadget is
+        // unbound under it; treating it as a retryable break-off spun
+        // the thread and flooded the log (PD2031, 2026-12-23).
+        assert!(gone(libc::ENODEV));
+        assert!(gone(libc::ESHUTDOWN));
+        assert!(gone(libc::EAGAIN));
+        assert!(!gone(libc::EIO));
+        assert!(!gone(libc::EINTR));
     }
 }

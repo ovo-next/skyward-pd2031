@@ -76,7 +76,7 @@ const PRESENT_EVERY_US: u64 = 16_667;
 /// media25 pacing exactly.
 const PRESENT_GRID: bool = false;
 /// Presents between `browser present-skyward` timing lines.
-const LOG_EVERY_PRESENTS: u64 = 60;
+const LOG_EVERY_PRESENTS: u64 = 300;
 
 /// What the keyboard is typing into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

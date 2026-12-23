@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, anyhow, bail};
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 #[cfg(target_os = "android")]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -229,7 +229,117 @@ pub const ASMODAY_LOG: &str = "/skyward/run/asmoday.log";
 
 /// The file [`kmsg`] writes its lines to as well, once [`keep_log`] opened
 /// it.
-static KEPT: OnceLock<Mutex<File>> = OnceLock::new();
+static KEPT: OnceLock<Mutex<Kept>> = OnceLock::new();
+
+/// The most the kept log may hold before its head is dropped. A log is
+/// for reading after the fact, and one that grows without bound fills
+/// the ramdisk and comes back from the computer at a size nobody can
+/// send (1.38 GB on PD2031, 2026-12-23, from a line repeating in a
+/// loop). Eight mebibytes is days of ordinary lines; the tail kept
+/// across a rotation is the part that says how it ended.
+const LOG_MOST: u64 = 8 << 20;
+const LOG_TAIL: u64 = 2 << 20;
+/// The same line this many times in a row is kept; past that it is
+/// counted, not written, and the count is told when a different line
+/// comes. A loop repeating one line is one fact, however often it says
+/// it.
+const REPEAT_MOST: u64 = 20;
+
+/// The kept log: its file, how much it holds, and the line last told
+/// with how often it has repeated since.
+struct Kept {
+    file: File,
+    bytes: u64,
+    most: u64,
+    tail: u64,
+    last: String,
+    repeats: u64,
+    suppressed: u64,
+}
+
+impl Kept {
+    fn new(file: File, bytes: u64) -> Kept {
+        Kept {
+            file,
+            bytes,
+            most: LOG_MOST,
+            tail: LOG_TAIL,
+            last: String::new(),
+            repeats: 0,
+            suppressed: 0,
+        }
+    }
+
+    /// Tell `text`, stamped `at` seconds since the phone started: the
+    /// lines that go to the kernel log as well — the text, a count of
+    /// repeats held back before it, or nothing where the text is one
+    /// repeat too many.
+    fn tell(&mut self, text: &str, at: f64) -> Result<Vec<String>> {
+        let mut lines = Vec::new();
+        if text == self.last && self.repeats > 0 {
+            self.repeats += 1;
+            if self.repeats > REPEAT_MOST {
+                self.suppressed += 1;
+                return Ok(lines);
+            }
+        } else {
+            if self.suppressed > 0 {
+                lines.push(format!(
+                    "the line before repeated {} more times and was not kept",
+                    self.suppressed
+                ));
+                self.suppressed = 0;
+            }
+            self.last = text.to_string();
+            self.repeats = 1;
+        }
+        lines.push(text.to_string());
+        for line in &lines {
+            writeln!(self.file, "[{at:>12.6}] {line}")
+                .with_context(|| format!("write {LOG}"))?;
+            self.bytes += (line.len() + 16) as u64;
+        }
+        if self.bytes > self.most {
+            self.rotate(at)?;
+        }
+        Ok(lines)
+    }
+
+    /// Drop the head of the log, keeping its tail behind a line that
+    /// says so. The file is appended to, so after it is cut short the
+    /// next line lands at the new end.
+    fn rotate(&mut self, at: f64) -> Result<()> {
+        let keep = self.tail.min(self.bytes);
+        let mut tail = vec![0u8; keep as usize];
+        self.file
+            .seek(SeekFrom::Start(self.bytes - keep))
+            .with_context(|| format!("read {LOG}"))?;
+        self.file
+            .read_exact(&mut tail)
+            .with_context(|| format!("read {LOG}"))?;
+        // Begin at a line, not inside one.
+        let from = tail.iter().position(|b| *b == b'\n').map_or(0, |i| i + 1);
+        let tail = &tail[from..];
+        self.file
+            .set_len(0)
+            .with_context(|| format!("cut {LOG} short"))?;
+        self.file
+            .seek(SeekFrom::Start(0))
+            .with_context(|| format!("cut {LOG} short"))?;
+        let marker = format!(
+            "[{at:>12.6}] the log passed {} bytes and its head was dropped;              what follows is its tail\n",
+            self.most
+        );
+        self.file
+            .write_all(marker.as_bytes())
+            .with_context(|| format!("write {LOG}"))?;
+        self.file
+            .write_all(tail)
+            .with_context(|| format!("write {LOG}"))?;
+        self.bytes = (marker.len() + tail.len()) as u64;
+        Ok(())
+    }
+}
 
 /// Whether the file [`keep_log`] opened was there already, an earlier run
 /// of the recovery service having kept its log in it.
@@ -241,9 +351,14 @@ pub fn keep_log(path: &Path) -> Result<()> {
     let again = path.exists();
     let file = OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(path)
         .with_context(|| format!("open {}", path.display()))?;
+    let bytes = file
+        .metadata()
+        .with_context(|| format!("open {}", path.display()))?
+        .len();
     // The recovery runs as root while adbd runs as the shell user on a
     // phone whose adbd takes no root from the recovery's properties — as
     // this phone's vivo adbd does not, its libraries holding no ro.secure
@@ -254,7 +369,14 @@ pub fn keep_log(path: &Path) -> Result<()> {
     #[cfg(target_os = "android")]
     file.set_permissions(std::fs::Permissions::from_mode(0o644))
         .with_context(|| format!("open {}", path.display()))?;
-    KEPT.set(Mutex::new(file))
+    let mut kept = Kept::new(file, bytes);
+    if kept.bytes > kept.most {
+        // An earlier run in this boot left a log past the cap; cut it
+        // to its tail now rather than carrying it all session.
+        let at = since_boot().map(|d| d.as_secs_f64()).unwrap_or(0.0);
+        kept.rotate(at)?;
+    }
+    KEPT.set(Mutex::new(kept))
         .map_err(|_| anyhow!("the log is kept in a file already"))?;
     RUNS_AGAIN
         .set(again)
@@ -285,19 +407,24 @@ const RECORD_MOST: usize = 1024 - 48;
 /// file takes the text first and whole; the kernel takes each of its lines
 /// as a record of its own, and a line longer than a record as several.
 pub fn kmsg(text: &str) -> Result<()> {
-    let kept = match KEPT.get() {
-        Some(kept) => {
-            let mut kept = kept.lock().expect("nothing panics while writing the log");
-            since_boot().and_then(|at| {
-                writeln!(kept, "[{:>12.6}] {text}", at.as_secs_f64())
-                    .with_context(|| format!("write {LOG}"))
-            })
-        }
-        None => Ok(()),
+    let (lines, kept) = match KEPT.get() {
+        Some(kept) => match since_boot() {
+            Ok(at) => {
+                let mut kept = kept.lock().expect("nothing panics while writing the log");
+                match kept.tell(text, at.as_secs_f64()) {
+                    Ok(lines) => (lines, Ok(())),
+                    Err(e) => (vec![text.to_string()], Err(e)),
+                }
+            }
+            Err(e) => (vec![text.to_string()], Err(e)),
+        },
+        None => (vec![text.to_string()], Ok(())),
     };
     let mut f = OpenOptions::new().write(true).open("/dev/kmsg")?;
-    for record in written(text) {
-        f.write_all(record.as_bytes())?;
+    for line in &lines {
+        for record in written(line) {
+            f.write_all(record.as_bytes())?;
+        }
     }
     kept
 }
@@ -660,6 +787,60 @@ mod tests {
             told.untold(Some("read capacity: no data")),
             "the same reason, after it went well in between"
         );
+    }
+
+    #[test]
+    fn the_kept_log_counts_repeats_instead_of_writing_them_all() {
+        let dir = std::env::temp_dir().join(format!("skyward-kept-log-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("recovery.log");
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let mut kept = Kept::new(file, 0);
+        for _ in 0..100 {
+            kept.tell("the same line", 1.0).unwrap();
+        }
+        let told = kept.tell("a different line", 2.0).unwrap();
+        assert_eq!(
+            told,
+            [
+                "the line before repeated 80 more times and was not kept",
+                "a different line"
+            ]
+        );
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(log.matches("the same line").count(), 20);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_kept_log_drops_its_head_and_keeps_its_tail() {
+        let dir = std::env::temp_dir().join(format!("skyward-kept-cap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("recovery.log");
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let mut kept = Kept::new(file, 0);
+        kept.most = 4096;
+        kept.tail = 1024;
+        for i in 0..500 {
+            kept.tell(&format!("line {i}"), i as f64).unwrap();
+        }
+        drop(kept);
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert!(log.len() <= 4096 + 64, "{} bytes", log.len());
+        assert!(log.contains("its head was dropped"), "{log:.200}");
+        assert!(log.contains("line 499"), "the tail is kept");
+        assert!(!log.contains("line 0\n"), "the head is gone");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
