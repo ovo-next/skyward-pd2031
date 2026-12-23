@@ -1300,10 +1300,7 @@ fn music_play(c: &mut Canvas, t: &Theme, f: &Fonts, l: Lang, state: &State) -> V
         t.pal.subtitle,
         None,
     );
-    let pct = format!(
-        "{}%",
-        state.media_volume as u32 * 100 / VOLUME_STEPS as u32
-    );
+    let pct = format!("{}%", state.media_volume as u32 * 100 / VOLUME_STEPS as u32);
     let pct_w = c.text_width(&f.label, &pct, m.sub_px);
     c.text(
         &f.label,
@@ -4223,13 +4220,19 @@ pub fn mount(cx: &Ctx) -> Frame {
         Ok(mounts) => {
             let subs: Vec<String> = mounts
                 .iter()
-                .map(|m| match m.holders.is_empty() {
-                    true => m.point.clone(),
-                    false => texts::mount::in_use_by(
-                        l,
-                        &m.point,
-                        m.holders.join(l.pick(texts::list::SEPARATOR)),
-                    ),
+                .map(|m| {
+                    let at = match &m.note {
+                        Some(note) => format!("{} · {note}", m.point),
+                        None => m.point.clone(),
+                    };
+                    match m.holders.is_empty() {
+                        true => at,
+                        false => texts::mount::in_use_by(
+                            l,
+                            &at,
+                            m.holders.join(l.pick(texts::list::SEPARATOR)),
+                        ),
+                    }
                 })
                 .collect();
             let rows: Vec<Row> = mounts
@@ -4251,9 +4254,17 @@ pub fn mount(cx: &Ctx) -> Frame {
                     .zip(mounts)
                     .enumerate()
                     .map(|(i, (&rect, m))| {
-                        let action = match m.holders.is_empty() {
-                            true => Action::MountToggle(i),
-                            false => Action::Unavailable(l.pick(texts::mount::CANT_UNMOUNT_IN_USE)),
+                        let action = if !m.toggleable {
+                            // Data/metadata: state only, tapping says why
+                            // there is no switch to throw.
+                            Action::Unavailable(l.pick(match m.base.as_str() {
+                                "metadata" => texts::mount::METADATA_KEPT,
+                                _ => texts::mount::DATA_KEPT,
+                            }))
+                        } else if m.holders.is_empty() {
+                            Action::MountToggle(i)
+                        } else {
+                            Action::Unavailable(l.pick(texts::mount::CANT_UNMOUNT_IN_USE))
                         };
                         Hit { rect, action }
                     }),

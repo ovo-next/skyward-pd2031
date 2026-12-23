@@ -78,7 +78,7 @@ pub fn entries(text: &str) -> Vec<Entry> {
 }
 
 /// Every entry of the phone's own table, read from wherever the table is.
-fn table() -> Result<Vec<Entry>> {
+pub fn table() -> Result<Vec<Entry>> {
     let mut out = Vec::new();
     for file in files() {
         let text = match std::fs::read_to_string(&file) {
@@ -158,6 +158,72 @@ pub fn mount(name: &str) -> Result<PathBuf> {
         &entry.options,
     )?;
     Ok(at)
+}
+
+/// A physical partition the mount page lists beside super's logical
+/// ones: its display name, the partition behind it, and where it sits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Physical {
+    pub name: String,
+    pub partition: String,
+    pub point: String,
+    pub filesystem: String,
+    /// Whether the page may mount/unmount it. `data` and `metadata`
+    /// are shown for their state only: data is opened by the decrypt
+    /// flow (never raw-mounted past it) and metadata holds the FBE
+    /// keys that flow needs, so neither is toggled here.
+    pub toggleable: bool,
+}
+
+/// The physical partitions worth listing, in page order, with the
+/// mount point each sits at where the phone's table does not say.
+/// Raw partitions (boot, recovery, vbmeta, dtbo and their kind, which
+/// the table marks `emmc`) are never listed: there is nothing to mount.
+/// `odm` is listed only where a phone actually has the partition —
+/// PD2031 has none (its table mounts cust at /oem instead).
+const PHYSICAL: [(&str, &str, &str); 7] = [
+    ("odm", "odm", "/odm"),
+    ("cust", "cust", "/oem"),
+    ("vgc", "vgc", "/vgc"),
+    ("cache", "cache", "/cache"),
+    ("metadata", "metadata", "/metadata"),
+    ("data", "userdata", "/data"),
+    ("persist", "persist", "/mnt/vendor/persist"),
+];
+
+/// The physical partitions to list: those the phone's table names with
+/// a real filesystem (not `logical` — those are super's rows already —
+/// and not raw `emmc`), plus any the table does not name but whose
+/// by-name node `exists` says is on the phone, at its usual point.
+/// Absent partitions are hidden, never shown as broken rows.
+pub fn physical_specs(entries: &[Entry], exists: impl Fn(&str) -> bool) -> Vec<Physical> {
+    let mut out = Vec::new();
+    for (name, partition, usual_point) in PHYSICAL {
+        let from_table = entries.iter().find(|e| {
+            names(e, partition)
+                && matches!(e.filesystem.as_str(), "ext4" | "f2fs" | "erofs")
+                && !e.extras.iter().any(|x| x == "logical")
+        });
+        let spec = match from_table {
+            Some(e) => Physical {
+                name: name.to_string(),
+                partition: partition.to_string(),
+                point: e.mount_point.clone(),
+                filesystem: e.filesystem.clone(),
+                toggleable: !matches!(name, "data" | "metadata"),
+            },
+            None if exists(partition) => Physical {
+                name: name.to_string(),
+                partition: partition.to_string(),
+                point: usual_point.to_string(),
+                filesystem: "ext4".to_string(),
+                toggleable: !matches!(name, "data" | "metadata"),
+            },
+            None => continue,
+        };
+        out.push(spec);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -261,5 +327,48 @@ system /system ext4 ro wait,,avb=vbmeta_system,logical,first_stage_mount,avb_key
             3,
             "the double comma in the system line is still one entry"
         );
+    }
+
+    #[test]
+    fn physical_partitions_are_the_filesystem_ones_the_phone_has() {
+        // PD2031's own table, trimmed: cust at /oem, no odm at all,
+        // logical system/vendor/product, raw boot/vbmeta/dtbo.
+        let table = entries(
+            "/dev/block/by-name/cust /oem ext4 ro wait,avb,first_stage_mount\n\
+             /dev/block/by-name/vgc /vgc ext4 ro wait,avb,first_stage_mount\n\
+             system /system ext4 ro wait,logical,first_stage_mount\n\
+             vendor /vendor ext4 ro wait,logical,first_stage_mount\n\
+             /dev/block/by-name/metadata /metadata ext4 noatime wait,formattable\n\
+             /dev/block/by-name/userdata /data f2fs noatime wait,fileencryption=aes-256-xts\n\
+             /dev/block/by-name/cache /cache ext4 noatime wait,check\n\
+             /dev/block/by-name/persist /mnt/vendor/persist ext4 noatime wait,check\n\
+             /dev/block/by-name/boot /boot emmc defaults first_stage_mount\n\
+             /dev/block/by-name/vbmeta /vbmeta emmc defaults defaults\n\
+             /dev/block/by-name/dtbo /dtbo emmc defaults defaults\n",
+        );
+        let specs = physical_specs(&table, |_| false);
+        let names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["cust", "vgc", "cache", "metadata", "data", "persist"],
+            "no odm on this phone, no logical, no raw"
+        );
+        assert_eq!(specs[0].point, "/oem", "cust sits where the table puts it");
+        let data = specs.iter().find(|s| s.name == "data").unwrap();
+        assert_eq!(data.partition, "userdata");
+        assert!(!data.toggleable, "data is the decrypt flow's, not a toggle");
+        assert!(
+            !specs
+                .iter()
+                .find(|s| s.name == "metadata")
+                .unwrap()
+                .toggleable
+        );
+        assert!(specs.iter().find(|s| s.name == "cache").unwrap().toggleable);
+        // No table read (vendor unmounted): by-name presence decides.
+        let specs = physical_specs(&[], |p| matches!(p, "cache" | "userdata"));
+        let names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["cache", "data"]);
+        assert_eq!(specs[1].point, "/data");
     }
 }

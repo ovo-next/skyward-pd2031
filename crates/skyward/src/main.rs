@@ -27,6 +27,8 @@ mod paniclog;
 #[cfg(target_os = "android")]
 #[allow(clippy::redundant_closure)]
 mod partwork;
+#[cfg(any(target_os = "android", test))]
+mod pstore;
 #[cfg(target_os = "android")]
 mod pty;
 #[cfg(target_os = "android")]
@@ -621,7 +623,17 @@ fn main() -> Result<()> {
             let kept = settings::read()?;
             skyward_sys::usb::set_adb(kept.adb());
             let _ = skyward_sys::kmsg("startup: starting the pages");
-            ui::run(&cfg, &programs, &font, &mono, &brand, kept, bcb::Request::default(), start, dump.as_deref())
+            ui::run(
+                &cfg,
+                &programs,
+                &font,
+                &mono,
+                &brand,
+                kept,
+                bcb::Request::default(),
+                start,
+                dump.as_deref(),
+            )
         }
     }
 }
@@ -893,7 +905,6 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
     Ok(())
 }
 
-
 /// Run the ramdisk audio probe once, on its own thread, after the
 /// vendor partition is mounted: it inventories the ALSA card, stages
 /// the smart-amp firmware, applies the vendor speaker route from
@@ -937,9 +948,7 @@ fn spawn_audio_probe() {
             let mut child = match child {
                 Ok(c) => c,
                 Err(e) => {
-                    let _ = skyward_sys::kmsg(&format!(
-                        "audio-probe: could not start: {e}"
-                    ));
+                    let _ = skyward_sys::kmsg(&format!("audio-probe: could not start: {e}"));
                     return;
                 }
             };
@@ -955,14 +964,10 @@ fn spawn_audio_probe() {
             }
             match child.wait() {
                 Ok(st) => {
-                    let _ = skyward_sys::kmsg(&format!(
-                        "audio-probe: finished {st}"
-                    ));
+                    let _ = skyward_sys::kmsg(&format!("audio-probe: finished {st}"));
                 }
                 Err(e) => {
-                    let _ = skyward_sys::kmsg(&format!(
-                        "audio-probe: wait failed: {e}"
-                    ));
+                    let _ = skyward_sys::kmsg(&format!("audio-probe: wait failed: {e}"));
                 }
             }
         });
@@ -1309,6 +1314,12 @@ fn recovery() -> Result<()> {
                 })?;
         }
         skyward_sys::keep_log(Path::new(skyward_sys::LOG))?;
+        // The kernel's kept records (ramoops) show at /sys/fs/pstore
+        // only once pstore is mounted there; unmounted it is an empty
+        // folder that reads as "no records". Mount it now, read-only,
+        // and log what was found; a failure never blocks the boot.
+        #[cfg(target_os = "android")]
+        pstore::mount_early();
         // The build marker: the recovery log must say which image
         // booted, so an old-build question can never come back. This
         // build keeps the watcher's words in a file under
@@ -1425,7 +1436,11 @@ fn recovery() -> Result<()> {
         // parent carries it out. There is no page here to report a failure
         // on, so the kernel log takes the word and the code says the rest.
         if request.work == bcb::Work::Exit {
-            let target = if request.shutdown_after { Power::Off } else { Power::System };
+            let target = if request.shutdown_after {
+                Power::Off
+            } else {
+                Power::System
+            };
             // The same ways out the pages have, down to the last one: the note,
             // the pipe, the log taken back for room, and then becoming the
             // service, which needs no file at all. A command that could only

@@ -809,8 +809,7 @@ impl App {
             Slider::MediaVolume => self.state.media_volume as f32 / VOLUME_STEPS as f32,
             Slider::MusicSeek => {
                 if self.state.music_dur_sec > 0 {
-                    self.state.music_pos_sec as f32
-                        / self.state.music_dur_sec as f32
+                    self.state.music_pos_sec as f32 / self.state.music_dur_sec as f32
                 } else {
                     0.0
                 }
@@ -838,8 +837,7 @@ impl App {
                 // seek itself fires on release (input.rs), so
                 // the player is not restarted per move.
                 if self.state.music_dur_sec > 0 {
-                    self.state.music_pos_sec =
-                        (level * self.state.music_dur_sec as f32) as u32;
+                    self.state.music_pos_sec = (level * self.state.music_dur_sec as f32) as u32;
                 }
             }
         }
@@ -896,12 +894,30 @@ mod tests {
         if y > H as f32 * 0.9 {
             scroll_to(&mut app, &f, y - H as f32 * 0.8, 0);
         }
-        assert_eq!(tap_at(&mut app, &f, &i, Action::Toggle(Switch::Adb), 2000), [Effect::Adb(false)]);
-        assert!(!app.state.adb && app.state.file_transfer, "file transfer stays as it was");
-        assert!(!app.settings().adb && app.settings().file_transfer, "which is what is kept");
-        assert_eq!(tap_at(&mut app, &f, &i, Action::Toggle(Switch::FileTransfer), 3000), [Effect::FileTransfer(false)]);
-        assert!(!app.state.adb, "and adb stays off as file transfer is turned off");
-        assert_eq!(tap_at(&mut app, &f, &i, Action::Toggle(Switch::Adb), 4000), [Effect::Adb(true)]);
+        assert_eq!(
+            tap_at(&mut app, &f, &i, Action::Toggle(Switch::Adb), 2000),
+            [Effect::Adb(false)]
+        );
+        assert!(
+            !app.state.adb && app.state.file_transfer,
+            "file transfer stays as it was"
+        );
+        assert!(
+            !app.settings().adb && app.settings().file_transfer,
+            "which is what is kept"
+        );
+        assert_eq!(
+            tap_at(&mut app, &f, &i, Action::Toggle(Switch::FileTransfer), 3000),
+            [Effect::FileTransfer(false)]
+        );
+        assert!(
+            !app.state.adb,
+            "and adb stays off as file transfer is turned off"
+        );
+        assert_eq!(
+            tap_at(&mut app, &f, &i, Action::Toggle(Switch::Adb), 4000),
+            [Effect::Adb(true)]
+        );
         assert!(app.state.adb && !app.state.file_transfer);
     }
 
@@ -912,22 +928,49 @@ mod tests {
         let said = |app: &App, text: Text| {
             let t = app.theme();
             crate::canvas::watch_texts();
-            pages::render(Screen::Installing, &Ctx { t: &t, f: &f, info: &i, state: &app.state, term: None, band: None, now: 0, wallpaper: None, tasks: &[], search_cache: None });
-            let drawn: String = crate::canvas::take_watched().drawn.iter().map(|drawn| drawn.text.replace(' ', "")).collect();
+            pages::render(
+                Screen::Installing,
+                &Ctx {
+                    t: &t,
+                    f: &f,
+                    info: &i,
+                    state: &app.state,
+                    term: None,
+                    band: None,
+                    now: 0,
+                    wallpaper: None,
+                    tasks: &[],
+                    search_cache: None,
+                },
+            );
+            let drawn: String = crate::canvas::take_watched()
+                .drawn
+                .iter()
+                .map(|drawn| drawn.text.replace(' ', ""))
+                .collect();
             drawn.contains(&app.state.lang.pick(text).replace(' ', ""))
         };
         let mut app = App::new(Screen::Home, W, H, PPD);
         app.start_sideload();
-        assert!(said(&app, texts::installing::TO_SIDELOAD), "from adb while adb is on");
+        assert!(
+            said(&app, texts::installing::TO_SIDELOAD),
+            "from adb while adb is on"
+        );
         app.install(Event::Waiting, 0);
         assert!(said(&app, texts::installing::SIDELOAD_NOTE));
 
         let mut app = App::new(Screen::Home, W, H, PPD);
         app.state.adb = false;
         app.start_sideload();
-        assert!(said(&app, texts::installing::TO_SIDELOAD_ADB_OFF) && !said(&app, texts::installing::TO_SIDELOAD));
+        assert!(
+            said(&app, texts::installing::TO_SIDELOAD_ADB_OFF)
+                && !said(&app, texts::installing::TO_SIDELOAD)
+        );
         app.install(Event::Waiting, 0);
-        assert!(said(&app, texts::installing::SIDELOAD_NOTE_ADB_OFF), "adb stays off once the wait ends");
+        assert!(
+            said(&app, texts::installing::SIDELOAD_NOTE_ADB_OFF),
+            "adb stays off once the wait ends"
+        );
         assert!(!said(&app, texts::installing::SIDELOAD_NOTE));
 
         let mut app = App::new(Screen::Home, W, H, PPD);
@@ -935,7 +978,10 @@ mod tests {
         app.start_rescue();
         assert!(said(&app, texts::installing::TO_RESCUE_ADB_OFF));
         app.install(Event::Waiting, 0);
-        assert!(said(&app, texts::installing::RESCUE_NOTE_ADB_OFF) && !said(&app, texts::installing::RESCUE_NOTE));
+        assert!(
+            said(&app, texts::installing::RESCUE_NOTE_ADB_OFF)
+                && !said(&app, texts::installing::RESCUE_NOTE)
+        );
     }
 
     #[test]
@@ -962,16 +1008,44 @@ mod tests {
             .rect;
         let y = track.centre().1 - app.top().1;
         let travel = track.w - track.h;
-        assert!(app.touch(Touch::Down(0, track.x + track.h / 2.0 + travel * 0.25, y), &f, 0).is_empty());
+        assert!(
+            app.touch(
+                Touch::Down(0, track.x + track.h / 2.0 + travel * 0.25, y),
+                &f,
+                0
+            )
+            .is_empty()
+        );
         assert!((app.panel(0).unwrap() - brightness_at(0.25)).abs() < 1e-5);
-        assert!(app.touch(Touch::Move(0, track.x + track.h / 2.0 + travel * 0.75, y + 40.0), &f, 0).is_empty());
+        assert!(
+            app.touch(
+                Touch::Move(0, track.x + track.h / 2.0 + travel * 0.75, y + 40.0),
+                &f,
+                0
+            )
+            .is_empty()
+        );
         assert!((app.panel(0).unwrap() - brightness_at(0.75)).abs() < 1e-5);
-        assert!(app.touch(Touch::Up(0), &f, 0).is_empty(), "the panel shows the brightness");
+        assert!(
+            app.touch(Touch::Up(0), &f, 0).is_empty(),
+            "the panel shows the brightness"
+        );
         assert_eq!(app.state.brightness, brightness_at(0.75));
         assert!(app.touch(Touch::Down(0, track.x, y), &f, 0).is_empty());
-        assert_eq!(app.panel(0), Some(MIN_BRIGHTNESS), "the left end is the floor");
-        assert!(app.touch(Touch::Move(0, track.x + track.w, y), &f, 0).is_empty());
-        assert_eq!(app.panel(0), Some(1.0), "the right end is the normal maximum");
+        assert_eq!(
+            app.panel(0),
+            Some(MIN_BRIGHTNESS),
+            "the left end is the floor"
+        );
+        assert!(
+            app.touch(Touch::Move(0, track.x + track.w, y), &f, 0)
+                .is_empty()
+        );
+        assert_eq!(
+            app.panel(0),
+            Some(1.0),
+            "the right end is the normal maximum"
+        );
         assert!(app.touch(Touch::Up(0), &f, 0).is_empty());
     }
 
@@ -987,17 +1061,39 @@ mod tests {
             .unwrap()
             .rect;
         let y = track.centre().1 - app.top().1;
-        assert!(app.touch(Touch::Down(0, track.x + track.w * 0.25, y), &f, 0).is_empty());
+        assert!(
+            app.touch(Touch::Down(0, track.x + track.w * 0.25, y), &f, 0)
+                .is_empty()
+        );
         let x = track.x + track.h / 2.0 + (track.w - track.h) * 0.8;
-        assert!(app.touch(Touch::Move(0, x, y + 40.0), &f, 0).is_empty(), "nothing taps while the finger moves");
-        assert_eq!(app.touch(Touch::Up(0), &f, 0), vec![Effect::Haptic], "let go, the motor taps");
+        assert!(
+            app.touch(Touch::Move(0, x, y + 40.0), &f, 0).is_empty(),
+            "nothing taps while the finger moves"
+        );
+        assert_eq!(
+            app.touch(Touch::Up(0), &f, 0),
+            vec![Effect::Haptic],
+            "let go, the motor taps"
+        );
         assert!((app.state.vibration - 0.8).abs() < 1e-5);
-        assert!(app.touch(Touch::Down(0, track.x - 50.0, y), &f, 0).is_empty());
-        assert!(app.touch(Touch::Up(0), &f, 0).is_empty(), "touched beside the track, the slider stays");
+        assert!(
+            app.touch(Touch::Down(0, track.x - 50.0, y), &f, 0)
+                .is_empty()
+        );
+        assert!(
+            app.touch(Touch::Up(0), &f, 0).is_empty(),
+            "touched beside the track, the slider stays"
+        );
         app.state.vibrate = false;
         app.touch(Touch::Down(0, track.x, y), &f, 0);
-        assert!(app.touch(Touch::Up(0), &f, 0).is_empty(), "with touch vibration off, the motor stays still");
-        assert_eq!(app.state.vibration, 0.0, "the strength still moves, down to the slider's left end");
+        assert!(
+            app.touch(Touch::Up(0), &f, 0).is_empty(),
+            "with touch vibration off, the motor stays still"
+        );
+        assert_eq!(
+            app.state.vibration, 0.0,
+            "the strength still moves, down to the slider's left end"
+        );
     }
 
     #[test]
@@ -1017,8 +1113,19 @@ mod tests {
         assert_eq!(app.frame(&f, &i).title, "語言");
         tap_back(&mut app, &f, &i, 0);
         app.tick(1000);
-        assert_eq!((app.screen(), &*app.frame(&f, &i).title), (Screen::Settings, "設定"), "and so does the page gone back to");
-        app.set_mounts(Ok(vec![MountRow { base: "odm".into(), point: "/odm".into(), mounted: true, holders: vec!["qseecomd".into()] }]));
+        assert_eq!(
+            (app.screen(), &*app.frame(&f, &i).title),
+            (Screen::Settings, "設定"),
+            "and so does the page gone back to"
+        );
+        app.set_mounts(Ok(vec![MountRow {
+            base: "odm".into(),
+            point: "/odm".into(),
+            mounted: true,
+            holders: vec!["qseecomd".into()],
+            note: None,
+            toggleable: true,
+        }]));
         tap(&mut app, &f, &i, Action::Open(Screen::Language));
         tap(&mut app, &f, &i, Action::Language(Lang::En));
         tap_back(&mut app, &f, &i, 0);
@@ -1111,8 +1218,15 @@ mod tests {
     fn logs_are_exported_as_ticked_where_they_can_go() {
         let (f, i) = (fonts(), info());
         let mut app = App::new(Screen::Logs, W, H, PPD);
-        let both = Effect::ExportLogs { logs: vec![Log::Recovery, Log::Kernel], storage: false };
-        assert_eq!(tap(&mut app, &f, &i, Action::ExportLogs), vec![both], "both, to the temporary folder, at first");
+        let both = Effect::ExportLogs {
+            logs: vec![Log::Recovery, Log::Kernel],
+            storage: false,
+        };
+        assert_eq!(
+            tap(&mut app, &f, &i, Action::ExportLogs),
+            vec![both],
+            "both, to the temporary folder, at first"
+        );
         app.logs_export_ended();
         tap(&mut app, &f, &i, Action::LogPart(0));
         tap(&mut app, &f, &i, Action::LogsTo(1));
@@ -1123,7 +1237,13 @@ mod tests {
         app.tick(1000);
         assert_eq!(app.deadline(1000), Some(TOAST_MS), "and says so");
         app.data_waiting(None);
-        assert_eq!(tap(&mut app, &f, &i, Action::ExportLogs), vec![Effect::ExportLogs { logs: vec![Log::Kernel], storage: true }]);
+        assert_eq!(
+            tap(&mut app, &f, &i, Action::ExportLogs),
+            vec![Effect::ExportLogs {
+                logs: vec![Log::Kernel],
+                storage: true
+            }]
+        );
         app.logs_export_ended();
         tap(&mut app, &f, &i, Action::LogPart(1));
         assert!(
@@ -1137,7 +1257,10 @@ mod tests {
         let (f, i) = (fonts(), info());
         let mut app = App::new(Screen::Logs, W, H, PPD);
         assert_eq!(app.state.logs_exporting, None, "none under way at first");
-        let both = Effect::ExportLogs { logs: vec![Log::Recovery, Log::Kernel], storage: false };
+        let both = Effect::ExportLogs {
+            logs: vec![Log::Recovery, Log::Kernel],
+            storage: false,
+        };
         assert_eq!(tap(&mut app, &f, &i, Action::ExportLogs), vec![both]);
         assert_eq!(
             app.state.logs_exporting,
@@ -1145,23 +1268,36 @@ mod tests {
             "said at once: the phone's details and the two logs"
         );
         assert!(
-            !app.frame(&f, &i).hits.iter().any(|h| h.action == Action::ExportLogs),
+            !app.frame(&f, &i)
+                .hits
+                .iter()
+                .any(|h| h.action == Action::ExportLogs),
             "and the page offers no second export while it runs"
         );
         app.logs_export_progress(2, 3);
-        assert_eq!(app.state.logs_exporting, Some((2, 3)), "the steps told show");
+        assert_eq!(
+            app.state.logs_exporting,
+            Some((2, 3)),
+            "the steps told show"
+        );
         // The rest of the page stays live meanwhile.
         tap(&mut app, &f, &i, Action::LogPart(0));
         assert!(!app.state.logs[0], "a log can still be unticked");
         app.logs_export_ended();
         assert_eq!(app.state.logs_exporting, None, "ended, however it went");
         assert!(
-            app.frame(&f, &i).hits.iter().any(|h| h.action == Action::ExportLogs),
+            app.frame(&f, &i)
+                .hits
+                .iter()
+                .any(|h| h.action == Action::ExportLogs),
             "and the page offers to export again"
         );
         assert_eq!(
             tap(&mut app, &f, &i, Action::ExportLogs),
-            vec![Effect::ExportLogs { logs: vec![Log::Kernel], storage: false }],
+            vec![Effect::ExportLogs {
+                logs: vec![Log::Kernel],
+                storage: false
+            }],
             "which starts the next one"
         );
     }
@@ -1170,26 +1306,72 @@ mod tests {
     fn the_logs_page_offers_the_logs_the_phone_has_now() {
         let (f, i) = (fonts(), info());
         let mut app = opened(Screen::Advanced, &f, &i);
-        assert_eq!(tap(&mut app, &f, &i, Action::Open(Screen::Logs)), vec![Effect::ReadLogSources], "it asks which there are");
+        assert_eq!(
+            tap(&mut app, &f, &i, Action::Open(Screen::Logs)),
+            vec![Effect::ReadLogSources],
+            "it asks which there are"
+        );
         let offered = |app: &mut App| -> Vec<Action> {
-            app.frame(&f, &i).hits.iter().map(|h| h.action).filter(|a| matches!(a, Action::LogPart(_))).collect()
+            app.frame(&f, &i)
+                .hits
+                .iter()
+                .map(|h| h.action)
+                .filter(|a| matches!(a, Action::LogPart(_)))
+                .collect()
         };
-        assert_eq!(offered(&mut app), [Action::LogPart(0), Action::LogPart(1)], "the recovery's and the kernel's are always there");
-        app.set_log_sources(LogSources { system: true, kept: 0 });
-        assert_eq!(offered(&mut app), [Action::LogPart(0), Action::LogPart(1), Action::LogPart(2)], "logd runs");
-        app.set_log_sources(LogSources { system: false, kept: 3 });
-        assert_eq!(offered(&mut app), [Action::LogPart(0), Action::LogPart(1), Action::LogPart(3)], "the kernel kept records");
-        let all_there = Effect::ExportLogs { logs: vec![Log::Recovery, Log::Kernel, Log::LastStart], storage: false };
-        assert_eq!(tap(&mut app, &f, &i, Action::ExportLogs), vec![all_there], "a log the phone has not is not exported, though ticked");
+        assert_eq!(
+            offered(&mut app),
+            [Action::LogPart(0), Action::LogPart(1)],
+            "the recovery's and the kernel's are always there"
+        );
+        app.set_log_sources(LogSources {
+            system: true,
+            kept: 0,
+        });
+        assert_eq!(
+            offered(&mut app),
+            [Action::LogPart(0), Action::LogPart(1), Action::LogPart(2)],
+            "logd runs"
+        );
+        app.set_log_sources(LogSources {
+            system: false,
+            kept: 3,
+        });
+        assert_eq!(
+            offered(&mut app),
+            [Action::LogPart(0), Action::LogPart(1), Action::LogPart(3)],
+            "the kernel kept records"
+        );
+        let all_there = Effect::ExportLogs {
+            logs: vec![Log::Recovery, Log::Kernel, Log::LastStart],
+            storage: false,
+        };
+        assert_eq!(
+            tap(&mut app, &f, &i, Action::ExportLogs),
+            vec![all_there],
+            "a log the phone has not is not exported, though ticked"
+        );
         app.logs_export_ended();
-        app.set_log_sources(LogSources { system: true, kept: 3 });
+        app.set_log_sources(LogSources {
+            system: true,
+            kept: 3,
+        });
         tap(&mut app, &f, &i, Action::LogPart(0));
         tap(&mut app, &f, &i, Action::LogPart(1));
         tap(&mut app, &f, &i, Action::LogPart(3));
-        assert_eq!(tap(&mut app, &f, &i, Action::ExportLogs), vec![Effect::ExportLogs { logs: vec![Log::System], storage: false }]);
+        assert_eq!(
+            tap(&mut app, &f, &i, Action::ExportLogs),
+            vec![Effect::ExportLogs {
+                logs: vec![Log::System],
+                storage: false
+            }]
+        );
         app.logs_export_ended();
         app.set_log_sources(LogSources::default());
-        assert!(tap(&mut app, &f, &i, Action::ExportLogs).is_empty(), "nothing ticked of what there is, nothing saved");
+        assert!(
+            tap(&mut app, &f, &i, Action::ExportLogs).is_empty(),
+            "nothing ticked of what there is, nothing saved"
+        );
     }
 
     /// Where a zone is in [`TIME_ZONES`], by its name in the tz database.

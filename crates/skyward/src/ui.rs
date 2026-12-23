@@ -650,19 +650,10 @@ fn log_sources() -> Result<LogSources> {
 /// where it shows them if it is not yet: read-only, so that nothing done
 /// there erases one. None on a kernel that keeps none.
 fn kept_records() -> Result<Vec<PathBuf>> {
-    let at = Path::new(skyward_info::PSTORE);
-    if !at.is_dir() {
-        return Ok(Vec::new());
-    }
-    if !mount::is_mount_point(at)? {
-        mount::mount(
-            Path::new("pstore"),
-            at,
-            "pstore",
-            &["ro", "nodev", "noexec", "nosuid"].map(String::from),
-        )?;
-    }
-    skyward_info::kept_records(at)
+    // Mounted read-only at startup (pstore::mount_early); this retries
+    // where that failed, and a failure here is the export's error to
+    // show, never a silent zero records.
+    crate::pstore::ensure()
 }
 
 /// What the phone's own programs logged since this start, as logcat prints
@@ -1687,9 +1678,110 @@ fn read_mounts(services: &[Service]) -> Result<Vec<skyward_ui::app::MountRow>> {
             point: point.display().to_string(),
             mounted: mounted.is_some(),
             holders: using.into_iter().collect(),
+            note: None,
+            toggleable: true,
+        });
+    }
+    // The phone's physical filesystem partitions beside super's:
+    // cust/cache/persist and their kind toggle read-only like the
+    // logical rows; data and metadata show state only (data is the
+    // decrypt flow's to open, metadata holds its keys). Absent ones
+    // (odm on PD2031) are hidden; one already listed from super is
+    // not listed twice. A table that cannot be read (vendor not
+    // mounted yet) falls back to by-name presence.
+    let entries = fstab::table().unwrap_or_default();
+    let specs = fstab::physical_specs(&entries, |partition| {
+        Path::new(skyward_block::BY_NAME).join(partition).exists()
+    });
+    for spec in specs {
+        if rows.iter().any(|r| r.base == spec.name) {
+            continue;
+        }
+        let point = PathBuf::from(&spec.point);
+        let mounted = mount::is_mount_point(&point).unwrap_or(false);
+        let mut using = BTreeSet::new();
+        if mounted && let Ok(Some(shown)) = mount::visible(&point) {
+            using.extend(holders.get(&shown.device).into_iter().flatten().cloned());
+        }
+        let note = match (spec.name.as_str(), mounted) {
+            ("data", true) => Some("已挂载，解密流程管理".to_string()),
+            ("data", false) => Some("未解密/未挂载，去解密页打开".to_string()),
+            ("metadata", true) => Some("已挂载，FBE 密钥".to_string()),
+            ("metadata", false) => Some("未挂载，FBE 密钥".to_string()),
+            _ => None,
+        };
+        rows.push(MountRow {
+            base: spec.name,
+            point: spec.point,
+            mounted,
+            holders: using.into_iter().collect(),
+            note,
+            toggleable: spec.toggleable,
         });
     }
     Ok(rows)
+}
+
+/// Mount or unmount a physical partition from the mount page,
+/// read-only like the logical rows. Data and metadata refuse here
+/// too, whatever the page sent: data is opened by the decrypt flow
+/// and metadata is left as that flow keeps it. Raw partitions are
+/// not in the physical list at all.
+fn toggle_physical(base: &str, mounting: bool) -> Result<()> {
+    ensure!(
+        !matches!(base, "data" | "userdata" | "metadata"),
+        "{base} 由解密流程管理，不在这里挂载/卸载"
+    );
+    let entries = fstab::table().unwrap_or_default();
+    let specs = fstab::physical_specs(&entries, |partition| {
+        Path::new(skyward_block::BY_NAME).join(partition).exists()
+    });
+    let spec = specs
+        .iter()
+        .find(|s| s.name == base)
+        .with_context(|| format!("这台手机没有 {base} 物理分区"))?;
+    let point = PathBuf::from(&spec.point);
+    if mounting {
+        if mount::is_mount_point(&point)? {
+            return Ok(());
+        }
+        let device = Path::new(skyward_block::BY_NAME).join(&spec.partition);
+        ensure!(device.exists(), "{} 不存在", device.display());
+        std::fs::create_dir_all(&point).with_context(|| format!("make {}", point.display()))?;
+        // Read-only, first filesystem the kernel accepts, as the
+        // logical rows mount; the table's own options (discard,
+        // checkpoint and their kind) are for a writable system mount.
+        mount::mount_ro(&device, &point)
+            .with_context(|| format!("mount {} ro on {}", spec.partition, spec.point))?;
+        let _ = skyward_sys::kmsg(&format!(
+            "mount page: {} mounted ro on {}",
+            spec.partition, spec.point
+        ));
+    } else if mount::is_mount_point(&point)? {
+        mount::umount(&point)
+            .with_context(|| format!("unmount {} from {}", spec.partition, spec.point))?;
+        let _ = skyward_sys::kmsg(&format!(
+            "mount page: {} unmounted from {}",
+            spec.partition, spec.point
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `base` is one of the mount page's physical partitions
+/// rather than a logical partition in super.
+fn is_physical(base: &str) -> bool {
+    matches!(
+        base,
+        "odm" | "cust" | "vgc" | "cache" | "metadata" | "data" | "persist"
+    ) && skyward_vab::slot_bases(
+        skyward_vab::current_slot()
+            .ok()
+            .flatten()
+            .unwrap_or(skyward_vab::Slot::Single),
+    )
+    .map(|bases| !bases.iter().any(|b| b == base))
+    .unwrap_or(true)
 }
 
 /// What the phone's boot control holds of the slots, or why it cannot be
@@ -1912,9 +2004,7 @@ fn audio_probe_run(mode: &str, percent: u32, timeout_ms: u64) -> bool {
     {
         Ok(child) => child,
         Err(e) => {
-            let _ = skyward_sys::kmsg(&format!(
-                "amp50/browser-audio: {mode} spawn failed: {e}"
-            ));
+            let _ = skyward_sys::kmsg(&format!("amp50/browser-audio: {mode} spawn failed: {e}"));
             return false;
         }
     };
@@ -3655,10 +3745,7 @@ impl Pages<'_> {
             return;
         }
         let percent = step as u32 * 100 / 15;
-        match std::fs::write(
-            "/tmp/skyward-music-volume",
-            format!("{percent}\n"),
-        ) {
+        match std::fs::write("/tmp/skyward-music-volume", format!("{percent}\n")) {
             Ok(()) => {
                 self.music_volume_written = Some(step);
                 let _ = skyward_sys::kmsg(&format!(
@@ -3666,9 +3753,7 @@ impl Pages<'_> {
                 ));
             }
             Err(e) => {
-                let _ = skyward_sys::kmsg(&format!(
-                    "music: volume file write failed: {e}"
-                ));
+                let _ = skyward_sys::kmsg(&format!("music: volume file write failed: {e}"));
             }
         }
     }
@@ -6273,7 +6358,12 @@ impl Pages<'_> {
             // page's to report; the recovery carries on.
             Effect::Mount(base) => {
                 let slot = skyward_vab::current_slot()?.unwrap_or(skyward_vab::Slot::Single);
-                if let Err(e) = skyward_vab::mount_one(slot, &base) {
+                let done = if is_physical(&base) {
+                    toggle_physical(&base, true)
+                } else {
+                    skyward_vab::mount_one(slot, &base).map(|_| ())
+                };
+                if let Err(e) = done {
                     self.app.mount_failed(MountFailure {
                         mounting: true,
                         base,
@@ -6284,7 +6374,12 @@ impl Pages<'_> {
             }
             Effect::Unmount(base) => {
                 let slot = skyward_vab::current_slot()?.unwrap_or(skyward_vab::Slot::Single);
-                if let Err(e) = skyward_vab::unmount_one(slot, &base) {
+                let done = if is_physical(&base) {
+                    toggle_physical(&base, false)
+                } else {
+                    skyward_vab::unmount_one(slot, &base)
+                };
+                if let Err(e) = done {
                     self.app.mount_failed(MountFailure {
                         mounting: false,
                         base,

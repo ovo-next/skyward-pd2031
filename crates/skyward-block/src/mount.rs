@@ -271,13 +271,21 @@ mod sys {
         let (src, dst) = (cstr(device)?, cstr(target)?);
         let ty = CString::new(filesystem).with_context(|| format!("{filesystem} holds a NUL"))?;
         let data = CString::new(own.as_str()).with_context(|| format!("{own} holds a NUL"))?;
+        // No options for the filesystem itself (pstore, debugfs and
+        // their kind take none): hand the kernel no data at all rather
+        // than an empty string some filesystems refuse to parse.
+        let data_ptr = if own.is_empty() {
+            null()
+        } else {
+            data.as_ptr().cast()
+        };
         if unsafe {
             libc::mount(
                 src.as_ptr(),
                 dst.as_ptr(),
                 ty.as_ptr(),
                 flags as libc::c_ulong,
-                data.as_ptr().cast(),
+                data_ptr,
             )
         } != 0
         {

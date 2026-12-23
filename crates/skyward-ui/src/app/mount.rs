@@ -13,6 +13,12 @@ pub struct MountRow {
     pub mounted: bool,
     /// The programs using it, which keep it from being unmounted.
     pub holders: Vec<String>,
+    /// A state the switch alone does not say, shown after the mount
+    /// point: data unopened, metadata kept for the decrypt flow.
+    pub note: Option<String>,
+    /// Whether tapping may mount/unmount it. Data and metadata show
+    /// their state only; tapping one explains instead of toggling.
+    pub toggleable: bool,
 }
 
 /// A mount or unmount the runtime could not carry out. The mount page says
@@ -82,12 +88,16 @@ mod tests {
                 point: "/vendor".into(),
                 mounted: false,
                 holders: Vec::new(),
+                note: None,
+                toggleable: true,
             },
             MountRow {
                 base: "odm".into(),
                 point: "/odm".into(),
                 mounted: true,
                 holders: Vec::new(),
+                note: None,
+                toggleable: true,
             },
         ]));
         let frame = app.frame(&f, &i);
@@ -112,12 +122,16 @@ mod tests {
                 point: "/mnt/system".into(),
                 mounted: true,
                 holders: Vec::new(),
+                note: None,
+                toggleable: true,
             },
             MountRow {
                 base: "vendor".into(),
                 point: "/vendor".into(),
                 mounted: false,
                 holders: Vec::new(),
+                note: None,
+                toggleable: true,
             },
         ]));
         let frame = app.frame(&f, &i);
@@ -164,12 +178,16 @@ mod tests {
                 point: "/odm".into(),
                 mounted: true,
                 holders: held,
+                note: None,
+                toggleable: true,
             },
             MountRow {
                 base: "vendor".into(),
                 point: "/vendor".into(),
                 mounted: true,
                 holders: Vec::new(),
+                note: None,
+                toggleable: true,
             },
         ]));
         let frame = app.frame(&f, &i);
@@ -193,6 +211,8 @@ mod tests {
             point: "/vendor".into(),
             mounted: false,
             holders: Vec::new(),
+            note: None,
+            toggleable: true,
         }]));
         let failure = MountFailure {
             mounting: true,
@@ -232,6 +252,8 @@ mod tests {
             point: "/odm".into(),
             mounted: true,
             holders: vec!["qseecomd".into()],
+            note: None,
+            toggleable: true,
         }]));
         tap(
             &mut app,
@@ -248,5 +270,36 @@ mod tests {
         assert_eq!(app.deadline(1000), Some(TOAST_MS));
         app.tick(TOAST_MS);
         assert_eq!(app.deadline(TOAST_MS), app.idle_due());
+    }
+
+    #[test]
+    fn data_and_metadata_show_state_without_a_toggle() {
+        let (f, i) = (fonts(), info());
+        let mut app = opened(Screen::Mount, &f, &i);
+        app.set_mounts(Ok(vec![
+            MountRow {
+                base: "cache".into(),
+                point: "/cache".into(),
+                mounted: false,
+                holders: Vec::new(),
+                note: None,
+                toggleable: true,
+            },
+            MountRow {
+                base: "data".into(),
+                point: "/data".into(),
+                mounted: false,
+                holders: Vec::new(),
+                note: Some("未解密/未挂载，去解密页打开".into()),
+                toggleable: false,
+            },
+        ]));
+        let frame = app.frame(&f, &i);
+        assert_eq!(frame.hits[0].action, Action::MountToggle(0));
+        assert!(
+            matches!(frame.hits[1].action, Action::Unavailable(_)),
+            "data explains instead of toggling: {:?}",
+            frame.hits[1].action
+        );
     }
 }

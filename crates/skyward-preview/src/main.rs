@@ -6070,6 +6070,8 @@ fn sample_mounts(unmounted: &[&str]) -> Vec<MountRow> {
                 point: point.into(),
                 mounted,
                 holders,
+                note: None,
+                toggleable: true,
             }
         })
         .collect()
