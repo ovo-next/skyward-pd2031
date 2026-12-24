@@ -24,11 +24,11 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// different clock.
 pub const SWEX_VERSION: &str = "0.1.7";
 
-/// Build round tag: logs and the delivered filename only (media51,
+/// Build round tag: logs and the delivered filename only (media52,
 /// ovo: no mediaNN on any UI surface). Mirrored in audio-probe logs,
 /// so a log file identifies its build unambiguously (the media44 log
 /// was re-sent as if it were media45, which had never been tested).
-pub const BUILD_TAG: &str = "media51";
+pub const BUILD_TAG: &str = "media52";
 
 /// The version as the UI says it (About, device info, settings):
 /// this extension's, and in brackets the Skyward release underneath.

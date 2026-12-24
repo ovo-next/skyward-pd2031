@@ -402,8 +402,11 @@ pub struct State {
     /// The Aether catalogue as last fetched (media49); empty
     /// until the store page first loads it over WiFi.
     pub store_apps: Vec<skyward_net::store::App>,
-    /// Ids the registry on /data says are installed.
+    /// Ids the registries (/data, and the temp one while
+    /// /data is encrypted) say are installed.
     pub store_installed: Vec<String>,
+    /// Where each installed store app's file sits: (id, path).
+    pub store_paths: Vec<(String, String)>,
     /// The store's status line: loading, offline, errors.
     pub store_status: String,
     /// Whether a catalogue load or a download is running.
@@ -638,6 +641,7 @@ impl Default for State {
             store_face: StoreFace::Home,
             store_apps: Vec::new(),
             store_installed: Vec::new(),
+            store_paths: Vec::new(),
             store_status: String::new(),
             store_busy: false,
             store_progress: None,

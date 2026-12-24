@@ -1741,6 +1741,29 @@ pub fn store(cx: &Ctx) -> Frame {
         );
         y += m.dp(36.0);
         y = wrap(&mut c, &app.description, m.margin, y, 6) + m.dp(12.0);
+        // Where a generic file lands, said before the tap;
+        // where an installed one sits, said after.
+        let saved_path = st
+            .store_paths
+            .iter()
+            .find(|(id, _)| id == &app.id)
+            .map(|(_, path)| path.clone());
+        if let Some(path) = &saved_path {
+            let note = if path.starts_with("/tmp/") {
+                format!("保存在临时文件夹 {path}，重启后消失")
+            } else {
+                format!("保存在 {path}")
+            };
+            y = wrap(&mut c, &note, m.margin, y, 3) + m.dp(8.0);
+        } else if app.kind == skyward_net::store::Kind::File {
+            y = wrap(
+                &mut c,
+                "下载到 /sdcard/Download；数据未解密时先放临时文件夹，重启后消失",
+                m.margin,
+                y,
+                3,
+            ) + m.dp(8.0);
+        }
         if !st.store_status.is_empty() {
             y = wrap(&mut c, &st.store_status, m.margin, y, 4) + m.dp(8.0);
         }
@@ -1795,6 +1818,8 @@ pub fn store(cx: &Ctx) -> Frame {
         } else {
             let label = if app.kind.needs_confirm() {
                 "下载（校验后确认刷入）"
+            } else if app.kind == skyward_net::store::Kind::File {
+                "下载文件"
             } else {
                 "下载安装"
             };
@@ -1942,13 +1967,29 @@ pub fn store(cx: &Ctx) -> Frame {
                     None,
                 );
                 let installed = st.store_installed.iter().any(|i| i == &app.id);
-                let sub = format!(
-                    "{} · {} · {}{}",
-                    app.kind.label(),
-                    app.category,
-                    size_text(app.size),
-                    if installed { " · 已安装" } else { "" }
-                );
+                // Mine says where the file sits; the other
+                // faces say what the app is.
+                let saved = (st.store_face == StoreFace::Mine)
+                    .then(|| {
+                        st.store_paths
+                            .iter()
+                            .find(|(id, _)| id == &app.id)
+                            .map(|(_, path)| path.clone())
+                    })
+                    .flatten();
+                let sub = match saved {
+                    Some(path) if path.starts_with("/tmp/") => {
+                        format!("临时文件夹 {path} · 重启消失")
+                    }
+                    Some(path) => path,
+                    None => format!(
+                        "{} · {} · {}{}",
+                        app.kind.label(),
+                        app.category,
+                        size_text(app.size),
+                        if installed { " · 已安装" } else { "" }
+                    ),
+                };
                 c.text_vc(
                     &f.body,
                     &sub,

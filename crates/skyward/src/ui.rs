@@ -2347,9 +2347,19 @@ struct Pages<'a> {
 
 /// What Aether store work tells the pages.
 enum StoreMsg {
-    Catalog(Vec<skyward_net::store::App>, Vec<String>, String),
+    Catalog(
+        Vec<skyward_net::store::App>,
+        Vec<String>,
+        Vec<(String, String)>,
+        String,
+    ),
     Progress(String, f32),
-    Installed(skyward_net::store::App, Option<String>, String),
+    Installed(
+        skyward_net::store::App,
+        Option<String>,
+        Option<String>,
+        String,
+    ),
     Uninstalled(String, String),
     Failed(String),
 }
@@ -3825,13 +3835,25 @@ impl Pages<'_> {
             );
             let msg = match skyward_net::store::fetch_catalog(&agent) {
                 Ok(catalog) => {
-                    let reg = skyward_net::store::Registry::load(Path::new(
+                    // Both registries: the real one on /data
+                    // and the temp one generic files use
+                    // while /data is encrypted. /data wins a
+                    // shared id (it is the lasting record).
+                    let mut paths: Vec<(String, String)> = Vec::new();
+                    for dir in [
+                        skyward_net::store::TEMP_STORE_DIR,
                         skyward_net::store::STORE_DIR,
-                    ));
+                    ] {
+                        let reg = skyward_net::store::Registry::load(Path::new(dir));
+                        for entry in reg.installed {
+                            paths.retain(|(id, _)| id != &entry.id);
+                            paths.push((entry.id, entry.path));
+                        }
+                    }
                     let installed: Vec<String> =
-                        reg.installed.iter().map(|i| i.id.clone()).collect();
+                        paths.iter().map(|(id, _)| id.clone()).collect();
                     let status = format!("ovo1179 商店 · {} 个应用", catalog.apps.len());
-                    StoreMsg::Catalog(catalog.apps, installed, status)
+                    StoreMsg::Catalog(catalog.apps, installed, paths, status)
                 }
                 Err(e) => {
                     let full = format!("{e:#}");
@@ -3858,15 +3880,45 @@ impl Pages<'_> {
         let cancel = self.store_cancel.clone();
         std::thread::spawn(move || {
             let msg = (|| -> StoreMsg {
-                // No decrypted /data, no store: refuse plainly
-                // instead of installing into RAM.
-                let dir = Path::new(skyward_net::store::STORE_DIR);
-                if std::fs::create_dir_all(dir).is_err() || !crate::wpe_test::data_writable() {
+                // No decrypted /data, no store — except a
+                // generic file, which the owner asked to land
+                // in Download or, failing that, the temp
+                // folder (media52). Everything else refuses
+                // plainly instead of installing into RAM.
+                let data_dir = Path::new(skyward_net::store::STORE_DIR);
+                let data_ready = std::fs::create_dir_all(data_dir).is_ok()
+                    && crate::wpe_test::data_writable();
+                if !data_ready && app.kind != skyward_net::store::Kind::File {
                     return StoreMsg::Failed(
                         "数据分区还没解密，商店装不了东西。先解密 /data 再来。".to_string(),
                     );
                 }
-                let dest = skyward_net::store::install_path(&app);
+                let dir = if data_ready {
+                    data_dir
+                } else {
+                    Path::new(skyward_net::store::TEMP_STORE_DIR)
+                };
+                // Collisions step aside; the app's own
+                // previous file (either registry) or same
+                // bytes may be overwritten.
+                let own = [
+                    skyward_net::store::STORE_DIR,
+                    skyward_net::store::TEMP_STORE_DIR,
+                ]
+                .iter()
+                .filter_map(|d| {
+                    skyward_net::store::Registry::load(Path::new(d))
+                        .installed
+                        .into_iter()
+                        .find(|i| i.id == app.id)
+                        .map(|i| PathBuf::from(i.path))
+                })
+                .next();
+                let dest = skyward_net::store::unique_dest(
+                    &skyward_net::store::dest_path(&app, data_ready),
+                    &app.sha256,
+                    own.as_deref(),
+                );
                 let agent = skyward_net::http::agent_timed(
                     servers,
                     Duration::from_secs(8),
@@ -3918,6 +3970,7 @@ impl Pages<'_> {
                 } else {
                     None
                 };
+                let saved = Some(dest.to_string_lossy().into_owned());
                 let status = match app.kind {
                     skyward_net::store::Kind::Wallpaper => {
                         format!("{} 已下载，正在设为桌面壁纸…", app.name)
@@ -3935,8 +3988,16 @@ impl Pages<'_> {
                     skyward_net::store::Kind::Book => {
                         format!("{} 已装到 /sdcard/Books", app.name)
                     }
+                    skyward_net::store::Kind::File if data_ready => {
+                        format!("{} 已下载到 {}", app.name, dest.display())
+                    }
+                    skyward_net::store::Kind::File => format!(
+                        "{} 已下载到临时文件夹 {}，重启后消失",
+                        app.name,
+                        dest.display()
+                    ),
                 };
-                StoreMsg::Installed(app, pending, status)
+                StoreMsg::Installed(app, pending, saved, status)
             })();
             let _ = tx.send(msg);
         });
@@ -3947,19 +4008,30 @@ impl Pages<'_> {
         let (tx, rx) = std::sync::mpsc::channel();
         self.store_rx = Some(rx);
         std::thread::spawn(move || {
-            let dir = Path::new(skyward_net::store::STORE_DIR);
-            let mut reg = skyward_net::store::Registry::load(dir);
-            let msg = match reg.forget(&app.id) {
-                Some(installed) => {
+            // Either registry may hold it: /data, or the
+            // temp one a generic file used while encrypted.
+            let mut found = false;
+            let mut failure: Option<String> = None;
+            for dir in [
+                skyward_net::store::STORE_DIR,
+                skyward_net::store::TEMP_STORE_DIR,
+            ] {
+                let dir = Path::new(dir);
+                let mut reg = skyward_net::store::Registry::load(dir);
+                if let Some(installed) = reg.forget(&app.id) {
+                    found = true;
                     let _ = std::fs::remove_file(&installed.path);
-                    match reg.save(dir) {
-                        Ok(()) => {
-                            StoreMsg::Uninstalled(app.id.clone(), format!("{} 已卸载", app.name))
-                        }
-                        Err(e) => StoreMsg::Failed(format!("卸载记录没写上：{e:#}")),
+                    if let Err(e) = reg.save(dir) {
+                        failure = Some(format!("卸载记录没写上：{e:#}"));
                     }
                 }
-                None => StoreMsg::Failed("这个应用不在已安装记录里".to_string()),
+            }
+            let msg = match (found, failure) {
+                (true, None) => {
+                    StoreMsg::Uninstalled(app.id.clone(), format!("{} 已卸载", app.name))
+                }
+                (true, Some(why)) => StoreMsg::Failed(why),
+                (false, _) => StoreMsg::Failed("这个应用不在已安装记录里".to_string()),
             };
             let _ = tx.send(msg);
         });
@@ -3976,11 +4048,11 @@ impl Pages<'_> {
         };
         for msg in msgs {
             match msg {
-                StoreMsg::Catalog(apps, installed, status) => {
-                    self.app.set_store_catalog(apps, installed, status)
+                StoreMsg::Catalog(apps, installed, paths, status) => {
+                    self.app.set_store_catalog(apps, installed, paths, status)
                 }
                 StoreMsg::Progress(id, share) => self.app.set_store_progress(&id, share),
-                StoreMsg::Installed(app, pending, status) => {
+                StoreMsg::Installed(app, pending, saved, status) => {
                     if app.kind == skyward_net::store::Kind::Wallpaper {
                         let path = skyward_net::store::install_path(&app);
                         let applied = (|| -> Result<()> {
@@ -4002,9 +4074,9 @@ impl Pages<'_> {
                             Ok(()) => format!("{} 已设为桌面壁纸", app.name),
                             Err(e) => format!("壁纸下载好了但没设上：{e:#}"),
                         };
-                        self.app.store_installed_done(&app.id, pending, status);
+                        self.app.store_installed_done(&app.id, pending, saved, status);
                     } else {
-                        self.app.store_installed_done(&app.id, pending, status);
+                        self.app.store_installed_done(&app.id, pending, saved, status);
                     }
                 }
                 StoreMsg::Uninstalled(id, status) => self.app.store_uninstalled_done(&id, status),

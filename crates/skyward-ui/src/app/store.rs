@@ -29,10 +29,12 @@ impl super::App {
         &mut self,
         apps: Vec<skyward_net::store::App>,
         installed: Vec<String>,
+        paths: Vec<(String, String)>,
         status: String,
     ) {
         self.state.store_apps = apps;
         self.state.store_installed = installed;
+        self.state.store_paths = paths;
         self.state.store_status = status;
         self.state.store_busy = false;
         self.refresh();
@@ -47,9 +49,19 @@ impl super::App {
     /// An install finished: `pending` is the saved path of a
     /// zip/update still waiting for the owner's explicit
     /// confirm before the installer is handed it.
-    pub fn store_installed_done(&mut self, id: &str, pending: Option<String>, status: String) {
+    pub fn store_installed_done(
+        &mut self,
+        id: &str,
+        pending: Option<String>,
+        saved: Option<String>,
+        status: String,
+    ) {
         if !self.state.store_installed.iter().any(|i| i == id) {
             self.state.store_installed.push(id.to_string());
+        }
+        if let Some(path) = saved {
+            self.state.store_paths.retain(|(i, _)| i != id);
+            self.state.store_paths.push((id.to_string(), path));
         }
         self.state.store_pending = pending.map(|path| (id.to_string(), path));
         self.state.store_progress = None;
@@ -69,6 +81,7 @@ impl super::App {
     /// An uninstall finished.
     pub fn store_uninstalled_done(&mut self, id: &str, status: String) {
         self.state.store_installed.retain(|i| i != id);
+        self.state.store_paths.retain(|(i, _)| i != id);
         if self
             .state
             .store_pending
@@ -112,6 +125,10 @@ mod tests {
         app.set_store_catalog(
             vec![mk("a", "星空壁纸", true), mk("b", "晚霞壁纸", false)],
             vec!["a".to_string()],
+            vec![(
+                "a".to_string(),
+                "/data/aether/wallpapers/a.png".to_string(),
+            )],
             "ovo1179 商店".to_string(),
         );
     }
